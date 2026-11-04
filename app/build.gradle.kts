@@ -1,4 +1,5 @@
 import java.util.Properties
+import org.gradle.api.tasks.testing.Test
 
 plugins {
  id("com.android.application")
@@ -30,8 +31,8 @@ android {
   applicationId = "com.ez.gboardw"
   minSdk = 31
   targetSdk = 36
-   versionCode = 8
-   versionName = "0.1.7"
+   versionCode = 9
+   versionName = "0.1.8"
  }
  compileOptions {
   sourceCompatibility = JavaVersion.VERSION_17
@@ -48,4 +49,11 @@ dependencies {
   implementation("org.luckypray:dexkit:2.2.0")
   compileOnly("de.robv.android.xposed:api:82")
  testImplementation("junit:junit:4.13.2")
+}
+
+tasks.withType<Test>().configureEach {
+ providers.environmentVariable("GBOARD_VI_RULES").orNull?.let { path ->
+  inputs.file(path).withPropertyName("gboardViRules")
+  environment("GBOARD_VI_RULES", path)
+ }
 }
