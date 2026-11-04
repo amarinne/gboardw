@@ -9,7 +9,7 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Injects word-initial w rules into Gboard's Vietnamese combination set.
+ * Injects initial w and missing ưo rules into Gboard's Vietnamese combination set.
  *
  * Resolution is dynamic: DexKit traces the loader from its stable rule-XML
  * log anchor, and [GboardPreflight] derives every member structurally, so

@@ -76,9 +76,45 @@ class WRulesTest {
         assertNull(apply("c\u1EE8ngw"))
     }
 
+    @Test fun incompleteHornPairAcceptsToneKeys() {
+        assertEquals("bướ", apply("bưos"))
+        assertEquals("bườ", apply("bưof"))
+        assertEquals("bưở", apply("bưor"))
+        assertEquals("bưỡ", apply("bưox"))
+        assertEquals("bượ", apply("bưoj"))
+        assertEquals("BƯỚ", apply("BƯOS"))
+        assertEquals("bƯớ", apply("bƯos"))
+        assertEquals("bưỚ", apply("bưOs"))
+    }
+
+    @Test fun hornPairMovesExistingToneToO() {
+        assertEquals("bướng", apply("bứong"))
+        assertEquals("bườn", apply("bừon"))
+        assertEquals("bưởi", apply("bửoi"))
+        assertEquals("bưỡu", apply("bữou"))
+        assertEquals("bượp", apply("bựop"))
+        assertEquals("bươn", apply("bưon"))
+    }
+
+    @Test fun hornPairRetonesAndPreservesRepeatEscape() {
+        assertEquals("bườ", apply("bứof"))
+        assertEquals("bướ", apply("bừos"))
+        assertEquals("bươs", apply("bứos"))
+        assertEquals("BƯƠS", apply("BỨOS"))
+    }
+
+    @Test fun hornPairLeavesExplicitModifierAndOtherVowelsToStock() {
+        assertNull(apply("bưo"))
+        assertNull(apply("bưow"))
+        assertNull(apply("bươs"))
+        assertNull(apply("bưas"))
+        assertNull(apply("bưus"))
+        assertNull(apply("bứw"))
+        assertNull(apply("quưos"))
+    }
+
     @Test fun ruleSetsAreOrderedAndWellFormed() {
         assertEquals(3, WRules.undoRules.size)
-        assertEquals(2, WRules.forwardRules.size)
         // R2 (coda) must precede R1 (bare).
         assert(WRules.undoRules[0].first.contains("([cgmnpt"))
         for ((re, _) in WRules.rules) {

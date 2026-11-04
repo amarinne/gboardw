@@ -24,6 +24,9 @@ package com.ez.gboardw
  * buffers stay on stock hook-undo (`wW`->`uW`, `cwnW`->`cunW` - both match
  * Unikey); no R2U exists because stock already handles every upper
  * vowel+coda+W buffer correctly (`CWnW`->`CUnW`).
+ * Missing `ưo` combinations also run after stock: tone keys and valid
+ * tails complete `ươ`, with the tone on `ơ`. This applies equally to
+ * `ư` produced by initial `w` and stock `uw`.
  *
  * Known stateless divergences from Unikey (identical buffers, different
  * key history - unresolvable without engine state; resolved toward the
@@ -53,11 +56,33 @@ internal object WRules {
      * those buffers (verified against the engine probe).
      */
     const val CODA = "([cgmnptCGMNPT]|[nN][gG]|[nN][hH]|[cC][hH])"
-    /** Forward maps (appended after stock). */
+
+    /** Complete ưo when a tone or tail arrives; leave an explicit w to stock. */
+    private val hornCompositionRules: List<Pair<String, String>> = buildList {
+        val prefix = MARKER + "1" + MARKER + "2"
+        for (u in listOf("ưừứửữự", "ƯỪỨỬỮỰ")) {
+            for ((o, hornO) in listOf('o' to "ơờớởỡợ", 'O' to "ƠỜỚỞỠỢ")) {
+                for ((index, key) in "fsrxj".withIndex()) {
+                    val tone = index + 1
+                    // Repeating a tone removes it and keeps the literal key.
+                    add((BOUND + ONSET + "${u[tone]}$o([$key${key.uppercaseChar()}])$") to
+                        (prefix + u[0] + hornO[0] + MARKER + "3"))
+                    add((BOUND + ONSET + "[$u]$o[$key${key.uppercaseChar()}]$") to
+                        (prefix + u[0] + hornO[tone]))
+                }
+                for (tone in u.indices) {
+                    add((BOUND + ONSET + "${u[tone]}$o([icmnptuICMNPTU]|[nN][gG])$") to
+                        (prefix + u[0] + hornO[tone] + MARKER + "3"))
+                }
+            }
+        }
+    }
+
+    /** Initial maps and missing horn-pair combinations, appended after stock. */
     val forwardRules: List<Pair<String, String>> = listOf(
         (BOUND + ONSET + "[w]$") to (MARKER + "1" + MARKER + "2\u01B0"),
         (BOUND + ONSET + "[W]$") to (MARKER + "1" + MARKER + "2\u01AF"),
-    )
+    ) + hornCompositionRules
     /** Repeat-toggle undos (prepended before stock; R2 first). */
     val undoRules: List<Pair<String, String>> = listOf(
         (BOUND + ONSET + "\u01B0" + CODA + "([w])$") to (MARKER + "1" + MARKER + "2w" + MARKER + "3" + MARKER + "4"),
@@ -68,15 +93,14 @@ internal object WRules {
     val rules: List<Pair<String, String>> = undoRules + forwardRules
     /**
      * JVM-testable equivalents (unit tests only; production sends [rules]
-     * verbatim to Gboard). MARKER->`S`, refs->$n, and Gboard's punct class
+     * verbatim to Gboard). MARKER->backslash, refs->$n, and Gboard's punct class
      * (rejected by java.util.regex) spelled as explicit ASCII ranges.
      */
     fun testPatterns(rules: List<Pair<String, String>>): List<Pair<Regex, String>> =
         rules.map { (re, rep) ->
-            val plainRe = re.replace("\uee5c", "S")
+            val plainRe = re.replace(MARKER, "\\")
                 .replace("[!-@[-`{-~]", "[\\x21-\\x40\\x5B-\\x60\\x7B-\\x7E]")
-            val plainRep = rep.replace("\uee5c1", "\$1").replace("\uee5c2", "\$2")
-                .replace("\uee5c3", "\$3").replace("\uee5c4", "\$4")
+            val plainRep = rep.replace(MARKER, "\$")
             Regex(plainRe) to plainRep
         }
 }
