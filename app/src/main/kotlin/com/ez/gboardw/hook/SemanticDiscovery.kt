@@ -1,0 +1,158 @@
+@file:OptIn(org.luckypray.dexkit.annotations.DexKitExperimentalApi::class)
+package com.ez.gboardw.hook
+
+import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
+import java.util.Locale
+import org.luckypray.dexkit.DexKitCacheBridge
+import org.luckypray.dexkit.query.matchers.MethodMatcher
+
+/** Stable anchors establish roles; connected fields and call edges disambiguate renamed members. */
+internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.RecyclableBridge, private val loader: ClassLoader) {
+    private val start = System.nanoTime()
+    private var queries = 0
+    private val symbols = linkedMapOf<String, String>()
+    private val bool = Boolean::class.javaPrimitiveType!!
+    private val void = Void.TYPE
+    private fun query(key: String, matcher: MethodMatcher): List<Method> {
+        check(++queries <= 48 && System.nanoTime() - start < 20_000_000_000L) { "budget_exhausted" }
+        val matches = bridge.getMethodsOrEmpty("semantic3-$key") { query -> query.matcher(matcher) }
+        check(matches.size <= 32) { "candidate_budget" }
+        return matches.map { it.getMethodInstance(loader) }
+    }
+    private fun one(role: String, matcher: MethodMatcher): Method = unique(role, query(role,matcher))
+    private fun shape(owner: Class<*>, result: Class<*>, vararg params: Class<*>) = owner.declaredMethods.filter {
+        !Modifier.isStatic(it.modifiers) && it.returnType == result && it.parameterTypes.contentEquals(params)
+    }
+    private fun fields(owner: Class<*>) = owner.declaredFields.filter { !Modifier.isStatic(it.modifiers) }
+    private fun put(role: String, method: Method): Method { symbols[role] = descriptor(method); return method }
+    private fun put(role: String, field: Field): Field { symbols[role] = descriptor(field); return field }
+    private fun same(owner: Class<*>, method: Method) = owner.getDeclaredMethod(method.name, *method.parameterTypes)
+    private fun calls(caller: Method, callee: Method) = query("edge-${symbols.size}-${queries}",
+        MethodMatcher.create(caller).addInvoke(descriptor(callee))).size == 1
+    private fun reads(method: Method): List<Field> {
+        var result = emptyList<Field>()
+        bridge.withBridge { native ->
+        // Materialize only one already selected method. Never extract broad invoke lists.
+        result = native.findMethod(org.luckypray.dexkit.query.FindMethod.create().matcher(MethodMatcher.create(method)))
+            .single().usingFields.map { it.field.getFieldInstance(loader) }.distinct()
+        }
+        return result
+    }
+
+    fun discover(): Map<String,String> {
+        val handle = put("handle", one("handle", MethodMatcher.create().usingEqStrings("LatinIme.handle").returnType(bool).paramCount(1)))
+        val latin = handle.declaringClass
+        val event = handle.parameterTypes.single()
+        put("activate",one("activate", MethodMatcher.create().declaredClass(latin).usingEqStrings("LatinIme.onActivate").returnType(void).paramCount(3)))
+        put("deactivate",one("deactivate", MethodMatcher.create().declaredClass(latin).usingEqStrings("onDeactivate()").returnType(void).paramCount(0)))
+        val receiver = put("managerReceiver",one("managerReceiver",MethodMatcher.create().usingEqStrings("ComposingTextEditorManager\$1.onReceive").returnType(void).paramCount(1)))
+        val managerField = put("manager",unique("manager",fields(latin).filter { f ->
+            fields(receiver.declaringClass).any { it.type == f.type } && f.type.interfaces.any { i ->
+                i.declaredMethods.size == 6 && shape(i,bool,event).size == 3
+            }
+        }))
+        val manager = managerField.type
+        val composer = unique("composer_type",manager.interfaces.filter { it.declaredMethods.size == 6 && shape(it,bool,event).size == 3 })
+        val callback = unique("callback_type",manager.interfaces.filter { it.declaredMethods.size == 7 && shape(it,void,String::class.java).size == 2 })
+        val active = put("active",unique("active",fields(manager).filter { it.type == composer }))
+        put("callback",unique("callback",fields(manager).filter { it.type == callback }))
+        put("locale",unique("locale",fields(latin).filter { it.type == Locale::class.java }))
+        val inherited = generateSequence(latin as Class<*>?) { it.superclass }.flatMap { fields(it).asSequence() }.toList()
+        put("definition",unique("definition",inherited.filter { it.type.name == "com.google.android.libraries.inputmethod.metadata.ImeDef" }))
+        val dispatch = put("dispatch",one("dispatch",MethodMatcher.create().declaredClass(manager).returnType(bool).paramTypes(event)
+            .addInvoke("Ljava/lang/Object;->getClass()Ljava/lang/Class;").addInvoke("Ljava/lang/Object;->equals(Ljava/lang/Object;)Z")))
+        put("composerDispatch",same(composer,dispatch))
+        val accept = put("accept",unique("accept",query("accept",MethodMatcher.create().declaredClass(manager).returnType(bool).paramTypes(event)
+            .addUsingField(descriptor(active))).filter { it.name != dispatch.name && shape(composer,bool,event).any { c -> c.name == it.name } }))
+        put("composerAccept",same(composer,accept))
+        put("composerOverride",unique("composer_override",shape(composer,bool,event).filter { it.name != dispatch.name && it.name != accept.name }))
+        val reset = put("composerReset",unique("composer_reset",shape(composer,void)))
+        val context = put("composerContext",unique("composer_context",composer.declaredMethods.filter { it.returnType == void && it.parameterCount == 1 }))
+        put("composerPending",unique("composer_pending",shape(composer,bool)))
+        // Identify lifecycle call edges, independent of Boolean.valueOf versus TRUE/FALSE compiler output.
+        val transitions = query("transitions",MethodMatcher.create().declaredClass(manager).returnType(void).paramTypes(composer)
+            .usingNumbers(listOf(-10213)).addUsingField(descriptor(active)))
+        val retiredCallback = unique("retired_callback",shape(callback,void,composer))
+        put("select",unique("select",transitions.filter { calls(it,context) }))
+        put("retire",unique("retire",transitions.filter { calls(it,retiredCallback) }))
+        val dead = unique("dead_key",query("dead_key",MethodMatcher.create().returnType(bool).paramTypes(event)
+            .addInvoke("Landroid/view/KeyCharacterMap;->getDeadChar(II)I").usingNumbers(listOf(28672))).filter { composer.isAssignableFrom(it.declaringClass) && it.name == dispatch.name })
+        val deadReset = same(dead.declaringClass,reset)
+        val stringCallbacks = shape(callback,void,String::class.java)
+        val compose = put("compose",unique("compose",stringCallbacks.filter { calls(deadReset,it) }))
+        put("commit",unique("commit",stringCallbacks.filter { it != compose }))
+        val zeroCallbacks = shape(callback,void)
+        // Begin calls a Latin reset method that forwards to manager's composer reset.
+        val managerReset = same(manager,reset)
+        val latinResets = query("latin_reset",MethodMatcher.create().declaredClass(latin).returnType(void).paramCount(0).addInvoke(descriptor(managerReset))).flatMap(::virtualDeclarations).distinct()
+        val beginImpl = unique("begin_impl",latinResets.flatMap { resetMethod -> query("begin_impl-${descriptor(resetMethod)}",MethodMatcher.create().returnType(void).paramCount(0).addInvoke(descriptor(resetMethod))) }.distinct()
+            .filter { callback.isAssignableFrom(it.declaringClass) && fields(it.declaringClass).count { f -> f.type == latin } == 1 && zeroCallbacks.any { c -> c.name == it.name } })
+        val begin = put("begin",same(callback,beginImpl))
+        put("clearSuggestions",unique("clearSuggestions",zeroCallbacks.filter { it != begin }))
+        val composeImpl = same(beginImpl.declaringClass, compose)
+        val editor = put("editor", unique("editor", reads(composeImpl).filter {
+            it.declaringClass.isAssignableFrom(latin) && it.type.isInterface
+        }))
+        val replaceParams = arrayOf(Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!,
+            CharSequence::class.java, bool, bool)
+        val replace = unique("replaceText", editor.type.methods.filter {
+            it.returnType == void && it.parameterTypes.contentEquals(replaceParams)
+        })
+        // Follow the host interface implementation to the anchored native wrapper operation.
+        val wrapperReplace = one("wrapper_replace", MethodMatcher.create().usingEqStrings("InputConnectionWrapper.replaceText")
+            .returnType(bool).paramTypes(*replaceParams))
+        val wrapperContract = unique("wrapper_contract", wrapperReplace.declaringClass.interfaces.flatMap { it.methods.toList() }
+            .filter { it.name == wrapperReplace.name && it.returnType == bool && it.parameterTypes.contentEquals(replaceParams) })
+        val forward = one("replace_forward", MethodMatcher.create().returnType(void).paramTypes(*replaceParams)
+            .addInvoke(descriptor(wrapperContract)))
+        unique("replace_implementation", query("replace_implementation", MethodMatcher.create().returnType(void)
+            .paramTypes(*replaceParams).addInvoke(descriptor(forward))).filter {
+                editor.type.isAssignableFrom(it.declaringClass) && it.name == replace.name
+            })
+        put("replaceText", replace)
+        val int = Int::class.javaPrimitiveType!!
+        val wrapperSurrounding = one("wrapper_surrounding", MethodMatcher.create()
+            .usingEqStrings("InputConnectionWrapper.getSurroundingText").paramTypes(int, int, int))
+        val snapshot = wrapperSurrounding.returnType
+        val surrounding = put("surroundingText", unique("surroundingText", editor.type.methods.filter {
+            it.returnType == snapshot && it.parameterTypes.contentEquals(arrayOf(int, int, int))
+        }))
+        val readContract = unique("read_contract", wrapperSurrounding.declaringClass.interfaces.flatMap { it.methods.toList() }
+            .filter { it.name == wrapperSurrounding.name && it.returnType == snapshot && it.parameterTypes.contentEquals(arrayOf(int, int, int)) })
+        unique("read_implementation", query("read_implementation", MethodMatcher.create().returnType(snapshot)
+            .paramTypes(int, int, int).addInvoke(descriptor(readContract))).filter {
+                editor.type.isAssignableFrom(it.declaringClass) && it.name == surrounding.name
+            })
+        val slice = "Ljava/lang/CharSequence;->subSequence(II)Ljava/lang/CharSequence;"
+        val length = "Ljava/lang/CharSequence;->length()I"
+        val before = put("snapshotBefore", one("snapshot_before", MethodMatcher.create().declaredClass(snapshot)
+            .returnType(CharSequence::class.java).paramCount(0).usingNumbers(listOf(0)).addInvoke(slice)))
+        val after = put("snapshotAfter", one("snapshot_after", MethodMatcher.create().declaredClass(snapshot)
+            .returnType(CharSequence::class.java).paramCount(0).addInvoke(slice).addInvoke(length)))
+        val selected = put("snapshotSelected", unique("snapshotSelected", shape(snapshot, CharSequence::class.java)
+            .filter { it != before && it != after }))
+        val indices = (reads(before) + reads(after) + reads(selected)).toSet()
+        put("snapshotOffset", unique("snapshotOffset", fields(snapshot).filter { it.type == int && it !in indices }))
+        val reason = context.parameterTypes.single()
+        val deadContext = same(dead.declaringClass,context)
+        put("ownChange",unique("ownChange",reason.declaredMethods.filter {
+            Modifier.isStatic(it.modifiers) && it.returnType == bool && it.parameterTypes.contentEquals(arrayOf(reason)) && calls(deadContext,it)
+        }))
+        val codeGetter = unique("code_getter",shape(event,Int::class.javaPrimitiveType!!))
+        val codeFields = reads(codeGetter)
+        val actions = put("actions",unique("actions",codeFields.filter { it.declaringClass == event && it.type.isArray && !it.type.componentType.isPrimitive }))
+        val action = actions.type.componentType
+        put("code",unique("code",codeFields.filter { it.declaringClass == action && it.type == Int::class.javaPrimitiveType }))
+        val deadFields = reads(dead)
+        put("payload",unique("payload",deadFields.filter { it.declaringClass == action && it.type == Any::class.java }))
+        put("modifiers",unique("modifiers",deadFields.filter { it.declaringClass == event && it.type == Int::class.javaPrimitiveType }))
+        val kind = put("eventKind",unique("eventKind",deadFields.filter { it.declaringClass == event && it.type.isEnum }))
+        val press = unique("press",kind.type.declaredFields.filter { it.isEnumConstant && (it.get(null) as Enum<*>).name == "PRESS" })
+        put("press",press)
+        require(deadFields.contains(press))
+        put("physical",one("physical",MethodMatcher.create().declaredClass(event).returnType(bool).paramCount(0).usingNumbers(listOf(7,9))))
+        return symbols.toMap()
+    }
+}

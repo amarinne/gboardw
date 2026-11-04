@@ -1,10 +1,3 @@
-# Gboard W to Ư
+# GboardW
 
-
-Tested on Gboard 18.1.3 & 18.1.4(`com.google.android.inputmethod.latin`).
-
-![](docs/wtelex.png)
-
-## License
-
-MIT
+Swaps Gboard's Vietnamese Telex engine for [Vikey](https://github.com/tonyminibot/Vikey), keeping Gboard's interface.

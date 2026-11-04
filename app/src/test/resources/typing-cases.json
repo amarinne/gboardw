@@ -1,0 +1,272 @@
+[
+  {
+    "id": "basic",
+    "keys": "tieengs vieetj ",
+    "expected": "tiếng việt "
+  },
+  {
+    "id": "early_tone",
+    "keys": "truowfng ",
+    "expected": "trường "
+  },
+  {
+    "id": "late_w",
+    "keys": "truongwf ",
+    "expected": "trường "
+  },
+  {
+    "id": "split_vowel",
+    "keys": "truwownfg ",
+    "expected": "trường "
+  },
+  {
+    "id": "bwosng",
+    "keys": "bwosng ",
+    "expected": "bướng "
+  },
+  {
+    "id": "buwosng",
+    "keys": "buwosng ",
+    "expected": "bướng "
+  },
+  {
+    "id": "buowsng",
+    "keys": "buowsng ",
+    "expected": "bướng "
+  },
+  {
+    "id": "caps",
+    "keys": "DDaf Nawngx ",
+    "expected": "Đà Nẵng "
+  },
+  {
+    "id": "tone_replace",
+    "keys": "aasf ",
+    "expected": "ầ "
+  },
+  {
+    "id": "tone_clear",
+    "keys": "aasz ",
+    "expected": "â "
+  },
+  {
+    "id": "w_escape",
+    "keys": "ww ",
+    "expected": "w "
+  },
+  {
+    "id": "five_tones",
+    "keys": "mas maf mar max maj ",
+    "expected": "má mà mả mã mạ "
+  },
+  {
+    "id": "modern",
+    "keys": "hoaf ",
+    "expected": "hoà "
+  },
+  {
+    "id": "english_more",
+    "keys": "more ",
+    "expected": "more "
+  },
+  {
+    "id": "english_TestFlight",
+    "keys": "TestFlight ",
+    "expected": "TestFlight "
+  },
+  {
+    "id": "english_this_makes_sense",
+    "keys": "this makes sense ",
+    "expected": "this makes sense "
+  },
+  {
+    "id": "english_see_you",
+    "keys": "see you ",
+    "expected": "see you "
+  },
+  {
+    "id": "english_the_theme_of_rust",
+    "keys": "the theme of rust ",
+    "expected": "the theme of rust "
+  },
+  {
+    "id": "english_as_soon_as",
+    "keys": "as soon as ",
+    "expected": "as soon as "
+  },
+  {
+    "id": "program_var_1",
+    "keys": "var ",
+    "expected": "var "
+  },
+  {
+    "id": "program_const_1",
+    "keys": "const ",
+    "expected": "const "
+  },
+  {
+    "id": "program_git_push_1",
+    "keys": "git push ",
+    "expected": "git push "
+  },
+  {
+    "id": "program_obj_dir_1",
+    "keys": "obj.dir ",
+    "expected": "obj.dir "
+  },
+  {
+    "id": "program_my_var_1",
+    "keys": "my_var ",
+    "expected": "my_var "
+  },
+  {
+    "id": "undo_more",
+    "keys": "more <",
+    "expected": "moẻ"
+  },
+  {
+    "id": "undo_undo_then_continue",
+    "keys": "booj source vaay <j ",
+    "expected": "bộ source vậy "
+  },
+  {
+    "id": "undo_undo_same_word",
+    "keys": "booj source vaay < ",
+    "expected": "bộ source vaay "
+  },
+  {
+    "id": "boundary_space",
+    "keys": "safe ",
+    "expected": "safe "
+  },
+  {
+    "id": "boundary_period",
+    "keys": "safe.",
+    "expected": "safe."
+  },
+  {
+    "id": "boundary_comma",
+    "keys": "safe,",
+    "expected": "safe,"
+  },
+  {
+    "id": "boundary_enter",
+    "keys": "safe|",
+    "expected": "safe\n"
+  },
+  {
+    "id": "boundary_bang",
+    "keys": "safe!",
+    "expected": "safe!"
+  },
+  {
+    "id": "boundary_question",
+    "keys": "safe?",
+    "expected": "safe?"
+  },
+  {
+    "id": "boundary_semicolon",
+    "keys": "safe;",
+    "expected": "safe;"
+  },
+  {
+    "id": "preview_safe",
+    "keys": "safe",
+    "expected": null
+  },
+  {
+    "id": "look_forward",
+    "keys": "vaof office its nhaats ",
+    "expected": "vào office ít nhất "
+  },
+  {
+    "id": "caps_context",
+    "keys": "e lieen heej been ASL ",
+    "expected": "e liên hệ bên ASL "
+  },
+  {
+    "id": "backspace_visible",
+    "keys": "buowsng<",
+    "expected": "bướn"
+  },
+  {
+    "id": "backspace_whole_vowel",
+    "keys": "aas<",
+    "expected": ""
+  },
+  {
+    "id": "context_reset",
+    "keys": "aa^s ",
+    "expected": "âs "
+  },
+  {
+    "id": "backspace_resync",
+    "keys": "cos<o ",
+    "expected": "co "
+  },
+  {
+    "id": "backspace_tone_remains",
+    "keys": "toans<n ",
+    "expected": "toán "
+  },
+  {
+    "id": "docs",
+    "keys": "docs ",
+    "expected": "docs "
+  },
+  {
+    "id": "docs_viet",
+    "keys": "xem docs nhes ",
+    "expected": "xem docs nhé "
+  },
+  {
+    "id": "teencode_z",
+    "keys": "zui zer ",
+    "expected": "zui zẻ "
+  },
+  {
+    "id": "teencode_k",
+    "keys": "thiks banj ",
+    "expected": "thík bạn "
+  },
+  {
+    "id": "office",
+    "keys": "office ",
+    "expected": "office "
+  },
+  {
+    "id": "office_auto_off",
+    "keys": "office ",
+    "expected": "office "
+  },
+  {
+    "id": "program_context",
+    "keys": "const var obj.dir my_var ",
+    "expected": "const var obj.dir my_var "
+  },
+  {
+    "id": "backspace_auto_on",
+    "keys": "cos<o ",
+    "expected": "co "
+  },
+  {
+    "id": "backspace_space",
+    "keys": "sex <<e ",
+    "expected": "se "
+  },
+  {
+    "id": "english_err",
+    "keys": "err ",
+    "expected": "err "
+  },
+  {
+    "id": "english_mix",
+    "keys": "let's mixx ",
+    "expected": "let's mix "
+  },
+  {
+    "id": "viet_sentence",
+    "keys": "tooi ddang gox tieengs Vieetj.",
+    "expected": "tôi đang gõ tiếng Việt."
+  }
+]
