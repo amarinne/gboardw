@@ -1,0 +1,32 @@
+package com.ez.gboardw.hook
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class InputPolicyTest {
+    @Test fun normalAndNoSuggestionTextFieldsAreSupported() {
+        for (type in listOf(1,0x20001,0x80001,0xa1,0x41)) assertTrue(InputPolicy.supportsField(type))
+    }
+    @Test fun passwordsEmailsUrlsAndNumericFieldsPassThrough() {
+        for (type in listOf(0x81,0x91,0xe1,0xd1,0x21,0x11,2,3,4,0)) assertFalse(InputPolicy.supportsField(type))
+    }
+    @Test fun physicalModifiersGesturesAndAlternatePayloadsPassThrough() {
+        val letter = listOf(29 to "a")
+        assertNull(InputPolicy.key(true,0,letter))
+        assertNull(InputPolicy.key(false,4096,letter))
+        assertNull(InputPolicy.key(false,0,listOf(-300 to "a")))
+        assertNull(InputPolicy.key(false,0,listOf(29 to "ab")))
+        assertNull(InputPolicy.key(false,0,letter+letter))
+        assertNull(InputPolicy.key(false,0,listOf(29 to "🙂")))
+    }
+    @Test fun onlySupportedSingleKeyPayloadsReachTheEngine() {
+        assertEquals('A',InputPolicy.key(false,0,listOf(29 to "A")))
+        assertEquals('a',InputPolicy.key(false,0,listOf(-10043 to "a")))
+        assertEquals('\b',InputPolicy.key(false,0,listOf(67 to null)))
+        assertEquals(' ',InputPolicy.key(false,0,listOf(62 to " ")))
+        for (c in ' '..'~') assertEquals(c,InputPolicy.key(false,0,listOf(29 to c.toString())))
+        assertNull(InputPolicy.key(false,0,listOf(66 to "\n")))
+        assertNull(InputPolicy.key(false,0,listOf(66 to " ")))
+        assertNull(InputPolicy.key(false,0,listOf(61 to "\t")))
+    }
+}
