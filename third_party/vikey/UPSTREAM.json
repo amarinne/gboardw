@@ -1,0 +1,24 @@
+{
+  "url": "https://github.com/tonyminibot/Vikey",
+  "revision": "a2df74f1c44a7f9c0aafbf8541cf473002780946",
+  "files": {
+    "ACKNOWLEDGEMENTS.md": "27078cde2fe154ba5240aa90aee94ae71795bf1daca07b4b75d76c4a554f4d6d",
+    "Engine/AutoSwitchData.h": "2188032a9a57b58dc272a1db3e251ea893a440c8584c17607e376352d67c0b27",
+    "Engine/BigramData.h": "26480c64c319a52c30dbf1d60fff4f9ad78ddbc1ae23d51557bfc851a97ef6d0",
+    "Engine/DataType.h": "f962e217730059a680062c9b9144dd21d2b2e975d9a4244914cbd5cdccd13417",
+    "Engine/Driver.cpp": "c362ac551707cecfd9ff88794df546d32dee3fcf53590733c3f94ee31bf6af74",
+    "Engine/Driver.h": "78a9f1d99a46865dde1c02c2f4292f6d89ecb0fc21787141cf7126b96a7234a5",
+    "Engine/Engine.cpp": "1bb3425c91383893120d66d7b74ce4decea4f606e77a2a1abc8b2d0750f6f40e",
+    "Engine/Engine.h": "41c806e6558007c546acf098f69dc23c8179c1bcd0f58ace2e602ed3f5058295",
+    "Engine/KeepWords.inc": "b8b5c49cbfaa46bb75161437d356c0a45c004a4a0d68962fbc5e6d6878c5c7c3",
+    "Engine/SmartSwitchKey.cpp": "d7c173e8762299306283edcd835ff6c180f244cb594c1dc17873ba06b2edabba",
+    "Engine/SmartSwitchKey.h": "b7fb23d0c2fcb2d791feb78f8793b426a42749114cc9eb74ad1a65ae4e84970d",
+    "Engine/TeencodeData.h": "694eb063834dc60609b4496cb8346dbe47db591f7a0a0adf9f108acaa9be8b9b",
+    "Engine/TouchModel.cpp": "67e269ad34e9a09c137bea01858d0b4d3d4c537daae5a22e178b64cedf375277",
+    "Engine/TouchModel.h": "2345c69277bac8836c0529d960a71b1137308572b4ef4d83eb984dde5092ebb5",
+    "Engine/Vietnamese.cpp": "3bf6d910be37efef4fb123d4bf8aafb381ae8667d73c7b7f0f1cd2b295ee7257",
+    "Engine/Vietnamese.h": "0de148438de1ca85c1e9948c60767c0812074c436017a13d9623659715917709",
+    "Engine/platforms/mac.h": "dc7d8f8e95c7e7dac542fb00c978272debefcab441a4816696a91f26fa00530c",
+    "LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+  }
+}
