@@ -50,14 +50,20 @@ internal class ComposerSession(val ime: Any, val manager: Any, private val acces
     fun isPress(event: Any): Boolean = access.field("eventKind").get(event) === access.field("press").get(null)
     fun isOurs(): Boolean = access.field("active").get(manager) === proxy
     fun maySelect(): Boolean = access.field("active").get(manager) == null
-    fun beforeHostHandle(event: Any) {
-        // LatinIme handles some actions before it reaches its composer manager.
-        if (depth == 0 && isPress(event) && composer?.hasHistory() == true && decode(event) == null) {
-            guarded {
-                composer!!.finishWord()
-                if (isOurs()) access.method("retire").invoke(manager, proxy)
-            }
+    fun beforeHostHandle(event: Any): Boolean {
+        if (depth != 0 || !isPress(event) || composer?.hasHistory() != true) return false
+        val key = decode(event)
+        if (key != null) {
+            // Commit separators before LatinIme can replace the active composing region.
+            return key != '\b' && !key.isLetterOrDigit() && key != '_' &&
+                (isOurs() || maySelect()) && dispatch(event)
         }
+        // LatinIme handles unsupported actions before it reaches its composer manager.
+        guarded {
+            composer!!.finishWord()
+            if (isOurs()) access.method("retire").invoke(manager, proxy)
+        }
+        return false
     }
     fun overrideAccept(event: Any): Boolean? = when {
         (isOurs() || maySelect()) && interested(event) -> true

@@ -172,6 +172,53 @@ class ComposerSessionTest {
         assertEquals("",manager.callback.pending)
         assertNull(manager.active)
     }
+    @Test fun symbolsCommitBeforeLatinImeHandlesTheOriginalEvent() {
+        for (symbol in "-+@# !?.,;:/") {
+            val (session,manager) = fixture()
+            for (c in "aa buowsng") assertTrue(dispatch(session,manager,key(c)))
+            val executions = session.executions
+            val consumed = session.beforeHostHandle(key(symbol))
+            assertEquals("â bướng$symbol",manager.callback.committed)
+            assertEquals("",manager.callback.pending)
+            assertEquals(true,consumed)
+            assertEquals(executions + 1,session.executions)
+            assertTrue(session.historyRetained)
+            assertTrue(session.isOurs())
+            // The next word still starts its own composing region.
+            assertTrue(dispatch(session,manager,key('a')))
+            assertEquals("â bướng${symbol}a",manager.callback.text())
+            assertEquals("a",manager.callback.pending)
+        }
+    }
+    @Test fun earlySeparatorCommitKeepsBackspaceUndoAndTelexContinuation() {
+        val (session,manager) = fixture()
+        for (c in "booj source vaay") assertTrue(dispatch(session,manager,key(c)))
+        assertTrue(session.beforeHostHandle(key(' ')))
+        assertEquals("bộ source vây ",manager.callback.text())
+        assertTrue(dispatch(session,manager,key('\b')))
+        assertEquals("bộ source vaay",manager.callback.text())
+        assertTrue(dispatch(session,manager,key('j')))
+        assertTrue(session.beforeHostHandle(key(' ')))
+        assertEquals("bộ source vậy ",manager.callback.committed)
+        assertEquals("",manager.callback.pending)
+    }
+    @Test fun earlyHandlingLeavesWordKeysPhasesAndOtherComposersAlone() {
+        val (session,manager) = fixture()
+        assertFalse(session.beforeHostHandle(key('-')))
+        for (c in "aa") assertTrue(dispatch(session,manager,key(c)))
+        val writes = manager.callback.writes
+        for (c in "aA5_\b") assertFalse(session.beforeHostHandle(key(c)))
+        for (kind in listOf(FakeKind.DOWN,FakeKind.UP,FakeKind.LONG_PRESS)) {
+            assertFalse(session.beforeHostHandle(key('-',kind)))
+        }
+        val stock = java.lang.reflect.Proxy.newProxyInstance(FakeComposer::class.java.classLoader,
+            arrayOf(FakeComposer::class.java)) { _, method, _ -> if(method.returnType == Boolean::class.javaPrimitiveType) false else null } as FakeComposer
+        manager.active = stock
+        assertFalse(session.beforeHostHandle(key('-')))
+        assertSame(stock,manager.active)
+        assertEquals(writes,manager.callback.writes)
+        assertEquals("â",manager.callback.pending)
+    }
     @Test fun delayedOwnContextEchoDoesNotDropTheRawKeys() {
         val (session,manager) = fixture()
         dispatch(session,manager,key('a'))
