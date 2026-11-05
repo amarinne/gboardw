@@ -51,7 +51,18 @@ internal class ComposerSession(val ime: Any, val manager: Any, private val acces
     fun isOurs(): Boolean = access.field("active").get(manager) === proxy
     fun maySelect(): Boolean = access.field("active").get(manager) == null
     fun beforeHostHandle(event: Any): Boolean {
-        if (depth != 0 || !isPress(event) || composer?.hasHistory() != true) return false
+        if (depth != 0 || composer?.hasHistory() != true) return false
+        if (!isPress(event)) {
+            // Swipe-down alternates go through Gboard's decoder, which can replace preedit.
+            if ((access.field("eventKind").get(event) as Enum<*>).name == "SLIDE_DOWN" &&
+                access.method("physical").invoke(event) != true && (isOurs() || maySelect())) {
+                guarded {
+                    composer!!.finishWord()
+                    if (isOurs()) access.method("retire").invoke(manager, proxy)
+                }
+            }
+            return false
+        }
         val key = decode(event)
         if (key != null) {
             // Commit separators before LatinIme can replace the active composing region.

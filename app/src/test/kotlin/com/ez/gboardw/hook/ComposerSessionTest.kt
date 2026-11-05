@@ -4,7 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import com.ez.gboardw.engine.GuardedHost
 
-enum class FakeKind { PRESS, DOWN, UP, LONG_PRESS }
+enum class FakeKind { PRESS, DOWN, UP, LONG_PRESS, SLIDE_DOWN }
 enum class FakeReason { SELF, EXTERNAL }
 class FakeAction(@JvmField val code: Int, @JvmField val payload: Any?)
 class FakeEvent(@JvmField val kind: FakeKind, @JvmField val actions: Array<FakeAction>,
@@ -201,6 +201,39 @@ class ComposerSessionTest {
         assertTrue(session.beforeHostHandle(key(' ')))
         assertEquals("bộ source vậy ",manager.callback.committed)
         assertEquals("",manager.callback.pending)
+    }
+    @Test fun swipeDownCommitsTheWordBeforeStockInsertsTheSymbol() {
+        for (symbol in "-+@#1_₫") {
+            val (session,manager) = fixture()
+            manager.callback.committed = "prefix 🙂 "
+            for (c in "aa buowsng") assertTrue(dispatch(session,manager,key(c)))
+            val swipe = FakeEvent(FakeKind.SLIDE_DOWN,arrayOf(FakeAction(-10027,symbol.toString())))
+            assertFalse(session.beforeHostHandle(swipe))
+            assertEquals("prefix 🙂 â bướng",manager.callback.committed)
+            assertEquals("",manager.callback.pending)
+            assertNull(manager.active)
+            assertFalse(session.historyRetained)
+            // Stock insertion replaces any remaining composing region.
+            manager.callback.insert(symbol.toString())
+            assertEquals("prefix 🙂 â bướng$symbol",manager.callback.text())
+            for (c in "aas ") assertTrue(dispatch(session,manager,key(c)))
+            assertEquals("prefix 🙂 â bướng${symbol}ấ ",manager.callback.text())
+        }
+    }
+    @Test fun swipeDownDoesNotStartAnEmptySessionOrWriteThroughAnotherComposer() {
+        val (session,manager) = fixture()
+        val swipe = key('@',FakeKind.SLIDE_DOWN)
+        assertFalse(session.beforeHostHandle(swipe))
+        assertEquals(0,manager.callback.writes)
+        for (c in "aa") assertTrue(dispatch(session,manager,key(c)))
+        val stock = java.lang.reflect.Proxy.newProxyInstance(FakeComposer::class.java.classLoader,
+            arrayOf(FakeComposer::class.java)) { _, method, _ -> if(method.returnType == Boolean::class.javaPrimitiveType) false else null } as FakeComposer
+        manager.active = stock
+        val writes = manager.callback.writes
+        assertFalse(session.beforeHostHandle(swipe))
+        assertEquals(writes,manager.callback.writes)
+        assertEquals("â",manager.callback.pending)
+        assertSame(stock,manager.active)
     }
     @Test fun earlyHandlingLeavesWordKeysPhasesAndOtherComposersAlone() {
         val (session,manager) = fixture()
