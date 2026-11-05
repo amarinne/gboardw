@@ -151,7 +151,9 @@ class EngineHook : IXposedHookLoadPackage {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val current = session ?: return
                     if (current.ime !== param.thisObject) return
-                    runCatching { current.beforeHostHandle(param.args[0]) }.onFailure { failSession(it) }
+                    runCatching {
+                        if (current.beforeHostHandle(param.args[0])) param.result = true
+                    }.onFailure { failSession(it) }
                 }
             })
             hooks += XposedBridge.hookMethod(access.method("accept"), object : XC_MethodHook() {
