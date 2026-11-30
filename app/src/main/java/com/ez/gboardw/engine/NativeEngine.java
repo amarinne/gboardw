@@ -1,5 +1,7 @@
 package com.ez.gboardw.engine;
 
+import java.text.Normalizer;
+
 /** The upstream engine has process-global state. Each field claims exclusive ownership. */
 public final class NativeEngine {
     static { System.loadLibrary("vikey"); }
@@ -18,13 +20,35 @@ public final class NativeEngine {
 
     public static synchronized boolean owns(long owner) { return owner == generation; }
 
+    /**
+     * Import the visible editor word directly as native graphemes (exact case,
+     * vowel shapes, đ, and tone), discarding any prior raw keystroke history so
+     * re-entered or backspaced words never resurrect deleted letters or
+     * auto-restore synthetic keys.
+     */
+    public static synchronized boolean importWord(long owner, String word) {
+        requireOwner(owner);
+        if (word == null || word.isEmpty()) {
+            resetNative();
+            return false;
+        }
+        String nfc = Normalizer.normalize(word, Normalizer.Form.NFC);
+        if (nfc.length() >= 32) {
+            resetNative();
+            return false;
+        }
+        if (importWordNative(nfc)) return true;
+        resetNative();
+        return false;
+    }
+
     public static synchronized Edit press(long owner, char key) {
         requireOwner(owner);
         String packed = pressNative(key);
-        if (packed == null || packed.length() < 2 || packed.charAt(1) > 1) {
+        if (packed == null || packed.isEmpty()) {
             throw new IllegalStateException("Unsupported native edit");
         }
-        return new Edit(packed.charAt(0), packed.substring(2));
+        return new Edit(packed.charAt(0), packed.substring(1));
     }
 
     private static void requireOwner(long owner) {
@@ -33,5 +57,6 @@ public final class NativeEngine {
 
     public record Edit(int deleteCount, String text) {}
     private static native void resetNative();
+    private static native boolean importWordNative(String nfcWord);
     private static native String pressNative(char key);
 }

@@ -2,17 +2,19 @@ package com.ez.gboardw.hook
 
 import org.junit.Assert.*
 import org.junit.Test
-import java.nio.file.Files
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import java.util.concurrent.Executors
 
 class ResolutionCacheTest {
+    @get:Rule val temporary = TemporaryFolder()
     private val generation = "a".repeat(64)
     private val symbols = mapOf("handle" to "LA;->b()Z")
-    private fun cache() = ResolutionCache(Files.createTempDirectory("vikey-cache").resolve("cache").toFile())
+    private fun cache() = ResolutionCache(temporary.newFolder().resolve("cache"))
     private fun positive() = Record(generation, Status.resolved, descriptors = symbols)
 
     @Test fun coldThenRestartedWarmNeverScansAgain() {
-        val dir = Files.createTempDirectory("vikey-warm"); val file = dir.resolve("cache").toFile()
+        val file = temporary.newFolder().resolve("cache")
         var scans = 0; var preflights = 0
         ResolutionCache(file).resolve(generation, 0, { scans++; positive() }, { preflights++; true })
         val result = ResolutionCache(file).resolve(generation, 1, { error("Warm scan") }, { preflights++; it == symbols })
@@ -51,7 +53,7 @@ class ResolutionCacheTest {
     }
     @Test fun corruptOrOversizedDataIsAMiss() {
         for (text in listOf("bad data", "a".repeat(33000))) {
-            val file = Files.createTempFile("vikey-bad", ".properties").toFile().apply { writeText(text) }
+            val file = temporary.newFile().apply { writeText(text) }
             assertEquals(Status.resolved,ResolutionCache(file).resolve(generation,0,{positive()},{true}).status)
         }
     }

@@ -16,6 +16,7 @@
 #include <string>
 #include <unordered_map>
 #include <cstdio>
+#include <cstdlib>
 
 static vector<Uint8> _charKeyCode = {
     KEY_BACKQUOTE, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0, KEY_MINUS, KEY_EQUALS,
@@ -110,6 +111,7 @@ static bool isRestoredW;
 static Uint16 keyForAEO;
 static bool isCheckedGrammar;
 static bool _isCaps = false;
+static bool _afterDigit = false;   //the word started right after a digit: a lone w is a unit (100W), not ư (D33)
 static int _spaceCount = 0; //add: July 30th, 2019
 static bool _isCharKeyCode;
 static vector<Uint32> _specialChar;
@@ -200,6 +202,13 @@ static bool asTeencodeVowels(const int& from, const int& to) {
     return plainA && plainB && ((a == KEY_I && b == KEY_E) || (a == KEY_O && b == KEY_Y && (!mark || mark == MARK2_MASK)));
 }
 
+static bool _explicitEdit = false; //user actively replaced a tone or peeled with z: protect shown word at boundary
+static bool _importedWord = false; //imported visible graphemes from editor (after Backspace / re-entry): never auto-restore
+static bool _asDoubleActive = false; //doubled same-tone escape active in current word (no modal English switch)
+static Uint32 _asDoubleTail[MAX_BUFF];
+static int _asDoubleTailN = 0;
+static bool _toneEscape = false;   //doubled tone key on a transformed vowel: tone-cancel + literal, not an English/raw restore
+
 void checkSpelling(const bool& forceCheckVowel=false) {
     _teenRule = false;
     _spellingOK = false;
@@ -261,6 +270,7 @@ void checkSpelling(const bool& forceCheckVowel=false) {
             if (k - j > 1 && forceCheckVowel) {
                 vector<vector<Uint32>>& vowelSet = _vowelCombine[CHR(j)];
                 for (l = 0; l < vowelSet.size(); l++) {
+                    if ((int)vowelSet[l].size() - 1 != k - j) continue;
                     _spellingFlag = false;
                     for (ii = 1; ii < vowelSet[l].size(); ii++) {
                         if (j + ii - 1 < _spellingEndIndex && vowelSet[l][ii] != ((CHR(j + ii - 1) | (TypingWord[j + ii - 1] & TONEW_MASK) | (TypingWord[j + ii - 1] & TONE_MASK)))) {
@@ -276,6 +286,11 @@ void checkSpelling(const bool& forceCheckVowel=false) {
                 }
             } else if (!IS_CONSONANT(CHR(j))) {
                 _spellingVowelOK = true;
+                // Open short vowels ă and â require a coda after an onset consonant (fixes ră -> raw while keeping rawn -> răn and lone ă/â).
+                if (forceCheckVowel && k - j == 1 && k == _spellingEndIndex && j > 0
+                    && CHR(j) == KEY_A && (TypingWord[j] & (TONE_MASK | TONEW_MASK))) {
+                    _spellingVowelOK = false;
+                }
             }
             if (!_spellingVowelOK && asTeencodeVowels(j, k) && k == _spellingEndIndex) { _spellingVowelOK = true; _teenRule = true; }   //bíe, gòy (open)
             
@@ -303,12 +318,18 @@ void checkSpelling(const bool& forceCheckVowel=false) {
                 (CHR(k - 1) == KEY_I || (CHR(k - 1) == KEY_U && (TypingWord[k - 1] & TONEW_MASK))))
                 { _spellingOK = true; _teenRule = true; }                                             //thík, ừk
             if (!_spellingOK && vTeencode && asTeencodeVowels(VSI, k) && k == _spellingEndIndex) { _spellingOK = true; _teenRule = true; }
-            //limit: end consonant "ch", "t" can not use with "~", "`", "?"
-            if (_spellingOK) {
-                if (_index >= 3 && CHR(_index-1) == KEY_H && CHR(_index-2) == KEY_C && !((TypingWord[_index-3] & MARK1_MASK) || (TypingWord[_index-3] & MARK5_MASK) || !(TypingWord[_index-3] & MARK_MASK))) {
-                    _spellingOK = false;
-                } else if (_index >= 2 && CHR(_index-1) == KEY_T && !((TypingWord[_index-2] & MARK1_MASK) || (TypingWord[_index-2] & MARK5_MASK) || !(TypingWord[_index-2] & MARK_MASK))) {
-                    _spellingOK = false;
+            // Checked finals (c, ch, p, t) only permit sắc, nặng, or no tone unless explicitly re-toned.
+            if (_spellingOK && !_explicitEdit) {
+                bool checkedCoda = (_index >= 3 && CHR(_index - 1) == KEY_H && CHR(_index - 2) == KEY_C)
+                    || (_index >= 2 && (CHR(_index - 1) == KEY_T || CHR(_index - 1) == KEY_C || CHR(_index - 1) == KEY_P));
+                if (checkedCoda) {
+                    for (int vi = VSI; vi < k && vi < _index; vi++) {
+                        Uint32 mk = TypingWord[vi] & MARK_MASK;
+                        if (mk && mk != MARK1_MASK && mk != MARK5_MASK) {
+                            _spellingOK = false;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -318,9 +339,6 @@ void checkSpelling(const bool& forceCheckVowel=false) {
     //the end of the word: a teencode-only spelling stays only if it's a known teencode word ("zero" isn't "zẻo")
     if (forceCheckVowel && _teenRule && _spellingOK && _spellingVowelOK && !asTeenKnown()) _spellingOK = false;
     tempDisableKey = !(_spellingOK && _spellingVowelOK);
-    
-    //cout<<"spelling vowel: "<<(_spellingVowelOK ? "OK": "Err")<<endl;
-    //cout<<"spelling: "<<(_spellingOK ? "OK": "Err")<<endl<<endl;
 }
 
 void checkGrammar(const int& deltaBackSpace) {
@@ -383,6 +401,9 @@ void checkGrammar(const int& deltaBackSpace) {
 }
 
 void insertKey(const Uint16& keyCode, const bool& isCaps, const bool& isCheckSpelling=true) {
+    // Scope _explicitEdit protection to the edited word; appending any further non-z letter
+    // (e.g. TestFlight -> Tèt + l + ight) clears it so illegal compounds still release raw at boundary.
+    if (!IS_KEY_Z(keyCode)) _explicitEdit = false;
     if (_index >= MAX_BUFF) {
         _longWordHelper.push_back(TypingWord[0]); //save long word
         //left shift
@@ -519,6 +540,12 @@ void restoreLastTypingState() {
 }
 
 void startNewSession() {
+    _afterDigit = false;
+    _toneEscape = false;
+    _explicitEdit = false;
+    _importedWord = false;
+    _asDoubleActive = false;
+    _asDoubleTailN = 0;
     _asDropN = 0;
     _index = 0;
     hBPC = 0;
@@ -527,6 +554,90 @@ void startNewSession() {
     _stateIndex = 0;
     _statesLost = false;
     _longWordHelper.clear();
+}
+
+static bool hasAnyMark() {
+    for (int x = 0; x < _index; x++) {
+        if (TypingWord[x] & MARK_MASK) return true;
+    }
+    return false;
+}
+
+static bool endsWithCheckedCoda() {
+    return (_index >= 3 && CHR(_index - 1) == KEY_H && CHR(_index - 2) == KEY_C)
+        || (_index >= 2 && (CHR(_index - 1) == KEY_C || CHR(_index - 1) == KEY_P || CHR(_index - 1) == KEY_T));
+}
+
+static bool decodeVisibleChar(Uint16 u, Uint32& out) {
+    static bool built = false;
+    static std::map<Uint16, Uint32> table;
+    if (!built) {
+        built = true;
+        static const Uint16 letters[26] = {KEY_A,KEY_B,KEY_C,KEY_D,KEY_E,KEY_F,KEY_G,KEY_H,KEY_I,KEY_J,KEY_K,KEY_L,KEY_M,
+                                           KEY_N,KEY_O,KEY_P,KEY_Q,KEY_R,KEY_S,KEY_T,KEY_U,KEY_V,KEY_W,KEY_X,KEY_Y,KEY_Z};
+        for (int q = 0; q < 26; q++) {
+            table[(Uint16)('a' + q)] = letters[q];
+            table[(Uint16)('A' + q)] = letters[q] | CAPS_MASK;
+        }
+        static const Uint16 digits[10] = {KEY_0,KEY_1,KEY_2,KEY_3,KEY_4,KEY_5,KEY_6,KEY_7,KEY_8,KEY_9};
+        for (int q = 0; q < 10; q++) table[(Uint16)('0' + q)] = digits[q];
+        table[(Uint16)'_'] = KEY_MINUS | CAPS_MASK;
+        static const Uint32 marks[5] = {MARK1_MASK, MARK2_MASK, MARK3_MASK, MARK4_MASK, MARK5_MASK};
+        for (const auto& kv : _unicodeTable) {
+            Uint32 base = kv.first;
+            const auto& vec = kv.second;
+            if (base == KEY_D && vec.size() >= 2) {
+                table[vec[0]] = KEY_D | TONE_MASK | CAPS_MASK;
+                table[vec[1]] = KEY_D | TONE_MASK;
+            } else if (vec.size() == 14) {
+                if (vec[0]) table[vec[0]] = base | TONE_MASK | CAPS_MASK;
+                if (vec[1]) table[vec[1]] = base | TONE_MASK;
+                if (vec[2]) table[vec[2]] = base | TONEW_MASK | CAPS_MASK;
+                if (vec[3]) table[vec[3]] = base | TONEW_MASK;
+                for (int m = 0; m < 5; m++) {
+                    if (vec[4 + m * 2]) table[vec[4 + m * 2]] = base | marks[m] | CAPS_MASK;
+                    if (vec[5 + m * 2]) table[vec[5 + m * 2]] = base | marks[m];
+                }
+            } else if (vec.size() == 10) {
+                for (int m = 0; m < 5; m++) {
+                    if (vec[m * 2]) table[vec[m * 2]] = base | marks[m] | CAPS_MASK;
+                    if (vec[m * 2 + 1]) table[vec[m * 2 + 1]] = base | marks[m];
+                }
+            }
+        }
+    }
+    auto it = table.find(u);
+    if (it == table.end()) return false;
+    out = it->second;
+    return true;
+}
+
+bool vImportVisibleWord(const Uint16* utf16, int len) {
+    if (!utf16 || len <= 0 || len >= MAX_BUFF) return false;
+    Uint32 decoded[MAX_BUFF];
+    for (int x = 0; x < len; x++) {
+        if (!decodeVisibleChar(utf16[x], decoded[x])) return false;
+    }
+    startNewSession();
+    _typingStates.clear();
+    _specialChar.clear();
+    _spaceCount = 0;
+    vAutoSwitchForget();
+    for (int x = 0; x < len; x++) TypingWord[x] = decoded[x];
+    _index = (Byte)len;
+    _stateIndex = 0;
+    _statesLost = true;
+    _importedWord = true;
+    if (hasAnyMark() && endsWithCheckedCoda()) {
+        for (int x = 0; x < _index; x++) {
+            Uint32 mk = TypingWord[x] & MARK_MASK;
+            if (mk && mk != MARK1_MASK && mk != MARK5_MASK) { _explicitEdit = true; break; }
+        }
+    }
+    checkSpelling();
+    if (_index >= 2 && CHR(_index - 1) == KEY_D && IS_CONSONANT(CHR(_index - 2)))
+        tempDisableKey = false;
+    return true;
 }
 
 void checkCorrectVowel(vector<vector<Uint16>>& charset, int& i, int& k, const Uint16& markKey) {
@@ -549,13 +660,11 @@ void checkCorrectVowel(vector<vector<Uint16>>& charset, int& i, int& k, const Ui
             break;
     }
     
-    //limit mark for end consonant: "C", "T"
-    if (isCorect && charset[i].size() > 1 && (IS_KEY_F(markKey) || IS_KEY_X(markKey) || IS_KEY_R(markKey))) {
-        if (charset[i][1] == KEY_C || charset[i][1] == KEY_T) {
-            isCorect = false;
-        } else if (charset[i].size() > 2 && (charset[i][2] == KEY_T)) {
-            isCorect = false;
-        }
+    // First tone on checked finals (c, ch, p, t) permits sắc or nặng only.
+    // Once a visible tone is already present, any tone key replaces it cleanly.
+    if (isCorect && !hasAnyMark() && endsWithCheckedCoda()
+        && (IS_KEY_F(markKey) || IS_KEY_X(markKey) || IS_KEY_R(markKey))) {
+        isCorect = false;
     }
     
     if (isCorect && k >= 0) {
@@ -605,17 +714,28 @@ Uint32 getCharacterCode(const Uint32& data) {
             key |= TONEW_MASK;
         }
         if (_unicodeTable.find(key) == _unicodeTable.end())
-            return data & ~STANDALONE_MASK; //not found (a standalone w that lost its ư is just u, never a raw flagged code)
+            return data & (CHAR_MASK | CAPS_MASK); //no precomposed form for this tone combo: plain letter, never a raw flagged code
         
-        return _unicodeTable[key][markElem] | CHAR_CODE_MASK;
+        if (markElem < 0 || markElem >= (int)_unicodeTable[key].size())
+            return data & (CHAR_MASK | CAPS_MASK); //no precomposed form for this combo: plain letter, never U+0000
+        Uint16 markedChar = _unicodeTable[key][markElem];
+        if (markedChar == 0)
+            return data & (CHAR_MASK | CAPS_MASK); //placeholder slot (e.g. u with ^, e with horn): plain letter, never U+0000
+        return markedChar | CHAR_CODE_MASK;
     } else { //doesn't has mark
         if (_unicodeTable.find(key) == _unicodeTable.end())
-            return data & ~STANDALONE_MASK; //not found (a standalone w that lost its ư is just u, never a raw flagged code)
+            return data & (CHAR_MASK | CAPS_MASK); //no precomposed form for this tone combo: plain letter, never a raw flagged code
         
         if (data & TONE_MASK) {
-            return _unicodeTable[key][capsElem] | CHAR_CODE_MASK;
+            Uint16 tonedChar = _unicodeTable[key][capsElem];
+            if (tonedChar == 0)
+                return data & (CHAR_MASK | CAPS_MASK); //placeholder slot: plain letter, never U+0000
+            return tonedChar | CHAR_CODE_MASK;
         } else if (data & TONEW_MASK) {
-            return _unicodeTable[key][capsElem + 2] | CHAR_CODE_MASK;
+            Uint16 tonedChar = _unicodeTable[key][capsElem + 2];
+            if (tonedChar == 0)
+                return data & (CHAR_MASK | CAPS_MASK); //placeholder slot: plain letter, never U+0000
+            return tonedChar | CHAR_CODE_MASK;
         } else {
             return data & ~STANDALONE_MASK; //not found (a standalone w that lost its ư is just u, never a raw flagged code)
         }
@@ -651,13 +771,37 @@ void findAndCalculateVowel(const bool& forGrammar) {
     }
 }
 
-void removeMark() {
-    findAndCalculateVowel(true);
+static bool peelByZ() {
     isChanged = false;
-    if (_index > 0) {
-        for (i = VSI; i <= VEI; i++) {
-            if (TypingWord[i] & MARK_MASK) {
-                TypingWord[i] &= ~MARK_MASK;
+    if (_index <= 0) {
+        hCode = vDoNothing;
+        return false;
+    }
+    int first = _index;
+    // Step 1: peel tone mark (sắc, huyền, hỏi, ngã, nặng)
+    for (int x = 0; x < _index; x++) {
+        if (TypingWord[x] & MARK_MASK) {
+            TypingWord[x] &= ~MARK_MASK;
+            if (x < first) first = x;
+            isChanged = true;
+        }
+    }
+    // Step 2: if no tone, peel vowel shape modifier (â, ă, ê, ô, ơ, ư / ươ)
+    if (!isChanged) {
+        for (int x = 0; x < _index; x++) {
+            if (!IS_CONSONANT(CHR(x)) && (TypingWord[x] & (TONE_MASK | TONEW_MASK))) {
+                TypingWord[x] &= ~(TONE_MASK | TONEW_MASK | STANDALONE_MASK);
+                if (x < first) first = x;
+                isChanged = true;
+            }
+        }
+    }
+    // Step 3: if no tone and no vowel modifier, peel đ / Đ -> d / D
+    if (!isChanged) {
+        for (int x = 0; x < _index; x++) {
+            if (CHR(x) == KEY_D && (TypingWord[x] & TONE_MASK)) {
+                TypingWord[x] &= ~TONE_MASK;
+                if (x < first) first = x;
                 isChanged = true;
             }
         }
@@ -665,15 +809,19 @@ void removeMark() {
     if (isChanged) {
         hCode = vWillProcess;
         hBPC = 0;
-        
-        for (i = _index - 1; i >= VSI; i--) {
+        for (int x = _index - 1; x >= first; x--) {
             hBPC++;
-            hData[_index - 1 - i] = GET(TypingWord[i]);
+            hData[_index - 1 - x] = GET(TypingWord[x]);
         }
         hNCC = hBPC;
-    } else {
-        hCode = vDoNothing;
+        return true;
     }
+    hCode = vDoNothing;
+    return false;
+}
+
+void removeMark() {
+    peelByZ();
 }
 
 bool canHasEndConsonant() {
@@ -825,6 +973,11 @@ void insertMark(const Uint32& markMask, const bool& canModifyFlag) {
     hBPC = hNCC = 0;
     
     findAndCalculateVowel();
+    // Complete ưo -> ươ when a tone key is applied (wos -> ướ, bwos -> bướ, buwos -> bướ).
+    if (vowelCount == 2 && VSI + 1 < _index && CHR(VSI) == KEY_U && (TypingWord[VSI] & TONEW_MASK)
+        && CHR(VSI + 1) == KEY_O && !(TypingWord[VSI + 1] & TONEW_MASK)) {
+        TypingWord[VSI + 1] |= TONEW_MASK;
+    }
     VWSM = 0;
     
     //detect mark position
@@ -859,6 +1012,13 @@ void insertMark(const Uint32& markMask, const bool& canModifyFlag) {
         //_index = 0;
         tempDisableKey = true;
     } else {
+        bool hadDifferentMark = false;
+        for (ii = VSI; ii < _index; ii++) {
+            if ((TypingWord[ii] & MARK_MASK) && !(TypingWord[ii] & markMask)) {
+                hadDifferentMark = true;
+                break;
+            }
+        }
         //remove other mark
         TypingWord[VWSM] &= ~MARK_MASK;
         
@@ -871,6 +1031,9 @@ void insertMark(const Uint32& markMask, const bool& canModifyFlag) {
             hData[kk--] = GET(TypingWord[ii]);
         }
         
+        if (canModifyFlag && hadDifferentMark) {
+            _explicitEdit = true;
+        }
         hBPC = _index - VSI;
     }
     hNCC = hBPC;
@@ -886,7 +1049,7 @@ void insertD(const Uint16& data, const bool& isCaps) {
                 //restore and disable temporary
                 hCode = vRestore;
                 TypingWord[ii] &= ~TONE_MASK;
-                hData[_index - 1 - ii] = TypingWord[ii];
+                hData[_index - 1 - ii] = GET(TypingWord[ii]);
                 tempDisableKey = true;
                 break;
             } else {
@@ -919,7 +1082,7 @@ void insertAOE(const Uint16& data, const bool& isCaps) {
                 //restore and disable temporary
                 hCode = vRestore;
                 TypingWord[ii] &= ~TONE_MASK;
-                hData[_index - 1 - ii] = TypingWord[ii];
+                hData[_index - 1 - ii] = GET(TypingWord[ii]);
                 //_index = 0;
                 if (data != KEY_O) //case thoòng
                     tempDisableKey = true;
@@ -969,12 +1132,12 @@ void insertW(const Uint16& data, const bool& isCaps) {
             hCode = vWillProcess;
             
             if ((CHR(VSI) == KEY_U && CHR(VSI+1) == KEY_O)) {
-                if (VSI - 2 >= 0 && TypingWord[VSI - 2] == KEY_T && TypingWord[VSI - 1] == KEY_H) {
+                if (VSI - 2 >= 0 && CHR(VSI - 2) == KEY_T && CHR(VSI - 1) == KEY_H) {
                     TypingWord[VSI+1] |= TONEW_MASK;
                     if (VSI + 2 < _index && CHR(VSI+2) == KEY_N) {
                         TypingWord[VSI] |= TONEW_MASK;
                     }
-                } else if (VSI - 1 >= 0 && TypingWord[VSI - 1] == KEY_Q) {
+                } else if (VSI - 1 >= 0 && CHR(VSI - 1) == KEY_Q) {
                     TypingWord[VSI+1] |= TONEW_MASK;
                 } else {
                     TypingWord[VSI] |= TONEW_MASK;
@@ -1029,7 +1192,7 @@ void insertW(const Uint16& data, const bool& isCaps) {
                     } else {
                         hCode = vRestore;
                         TypingWord[ii] &= ~TONEW_MASK;
-                        hData[_index - 1 - ii] = TypingWord[ii];
+                        hData[_index - 1 - ii] = GET(TypingWord[ii]);
                         isRestoredW = true;
                         //_index++;
                     }
@@ -1065,7 +1228,6 @@ void reverseLastStandaloneChar(const Uint32& keyCode, const bool& isCaps) {
     hData[0] = GET(TypingWord[_index - 1]);
 }
 
-static bool _afterDigit = false;   //the word started right after a digit: a lone w is a unit (100W), not ư (D33)
 void checkForStandaloneChar(const Uint16& data, const bool& isCaps, const Uint32& keyWillReverse) {
     if (_index > 0 && CHR(_index - 1) == keyWillReverse && TypingWord[_index - 1] & TONEW_MASK) {   //w, [ or ] can start a word
         hCode = vWillProcess;
@@ -1239,6 +1401,7 @@ void handleMainKey(const Uint16& data, const bool& isCaps) {
 
 static int asStatesWithDrops(Uint32* full, const int& maxN);
 bool checkRestoreIfWrongSpelling(const int& handleCode) {
+    if (_toneEscape || _explicitEdit || _importedWord || _asDoubleActive) return false;
     if (!wordFitsBuffer()) return false;
     for (ii = 0; ii < _index; ii++) {
         if (!IS_CONSONANT(CHR(ii)) &&
@@ -1626,7 +1789,20 @@ static int asStatesWithDrops(Uint32* full, const int& maxN) {
     return n;
 }
 
+/** B7 legality: is the word on screen a legal Vietnamese spelling? This is a spelling
+ *  question only: a rare syllable with no dictionary entry is still legal, and a common
+ *  English word is not illegal because of its frequency. */
+static bool asShownIsLegalVietnamese() {
+    if (_index == 0) return false;
+    bool savedTemp = tempDisableKey;
+    checkSpelling(true);          //runs the syllable rules on TypingWord/_index as shown
+    bool legal = !tempDisableKey;
+    tempDisableKey = savedTemp;
+    return legal;
+}
+
 static bool asShouldRestoreToEnglishCore() {
+    if (_toneEscape || _explicitEdit || _importedWord || _asDoubleActive) return false;
     if (!asEnabled() || !_asWordStartOk) return false;
     asInitLetters();
     if (_stateIndex < 2 || _stateIndex < _index) return false;
@@ -1637,7 +1813,7 @@ static bool asShouldRestoreToEnglishCore() {
     if (_asDropN > 0 && _stateIndex >= 3 && _stateIndex + _asDropN < MAX_BUFF - 1) {   //4+ keys: "aaa" stays Telex "aa"
         Uint32 full[MAX_BUFF];
         int n = asStatesWithDrops(full, MAX_BUFF);
-            bool savedTemp = tempDisableKey;
+        bool savedTemp = tempDisableKey;
         checkSpelling(true);
         bool invalid = tempDisableKey;   //the shown word is no syllable ("chée")
         tempDisableKey = savedTemp;
@@ -1649,50 +1825,21 @@ static bool asShouldRestoreToEnglishCore() {
         }
     }
     if (!wordOk) return false;
+    //A doubled letter that escaped to a single letter (ww -> w) is the user's literal
+    //letter, not an English word: never restore the doubled raw keys at a boundary.
+    if (_stateIndex == 2 && (KeyStates[0] & ~CAPS_MASK) == (KeyStates[1] & ~CAPS_MASK) && word[0] && !word[1]) return false;
     if (!transformed) {
         //no marks left, but Telex ate a key on the way ("seemed" -> "semed", "cheese" -> "chees"): put back an English word
-        if (asRawWord(KeyStates, _stateIndex, raw) && strcmp(raw, word) != 0 && asEnglishScore(raw) != AS_MISSING)
-            return true;
-#ifndef AS_PLAIN_AFTER_AMBIGUOUS
-#define AS_PLAIN_AFTER_AMBIGUOUS 1
-#endif
-#if AS_PLAIN_AFTER_AMBIGUOUS
-        //An English-only word that looks the same in both modes ("makes") right after an ambiguous word that
-        //stayed Vietnamese ("thí" = this): together they are English. Switch now and fix the earlier word.
-        if (_asPrevCount < 1 || !_asPrev[0].lookbackOk || _asPrev[0].same) return false;
-        if (_asPrev[0].en < _asPrev[0].vn + AS_PLAIN_MARGIN) return false;   //the earlier word must lean English
-        if (!asRawWord(KeyStates, _stateIndex, raw)) return false;
-        return asEnglishScore(raw) != AS_MISSING && asVietnameseScore(raw) == AS_MISSING;
-#else
-        return false;
-#endif
+        return asRawWord(KeyStates, _stateIndex, raw) && strcmp(raw, word) != 0 && asEnglishScore(raw) != AS_MISSING;
     }
     if (!asRawWord(KeyStates, _stateIndex, raw)) return false;
     int en = asEnglishScore(raw);
     int vn = asVietnameseScore(word);
-    //a capitalised word mid-sentence (D37): which capitalised reading real text uses
-    if (_asCapMid && vn != AS_MISSING && _asPrevCount >= 1 && asCapitalisedOnly(KeyStates, _stateIndex)) {   //names need not be English words (Los, Las)
-        int cv = asCapVote(raw);
-        if (cv <= -AS_CAP_MARGIN) return true;
-        if (cv >= AS_CAP_MARGIN) return false;
-    }
 
-#ifndef AS_ACRONYM
-#define AS_ACRONYM 1
-#endif
-#ifndef AS_ACRONYM_VN
-#define AS_ACRONYM_VN 5     //below ~3 per million: tuned on Tinhte (acronyms) vs all-caps Vietnamese news
-#endif
-#ifndef AS_ACRONYM_VN_AMID
-#define AS_ACRONYM_VN_AMID 15   //right after a lowercase word ("con NAS này"): Caps Lock Vietnamese comes in runs (D27)
-#endif
-#if AS_ACRONYM
-    //2+ capitals (NAS, HDD, SATA, GoPro) that Telex turned into a rare or invalid syllable: an acronym or a name (D23)
-    //not inside a run of capitals: no earlier word, or a lowercase one
-    bool afterLower = _asPrevCount < 1 || _asPrev[0].rawCount < 1;
-    if (!afterLower) { afterLower = true; for (int x = 0; x < _asPrev[0].rawCount; x++) if (_asPrev[0].raw[x] & CAPS_MASK) afterLower = false; }
-    if (!asFewCapitals(KeyStates, _stateIndex) && (vn == AS_MISSING || vn < (afterLower ? AS_ACRONYM_VN_AMID : AS_ACRONYM_VN))) {
-        bool vowelChanged = false;   //Vietnamese acronyms only have đ changed (VĐV, HĐND, BĐS): they stay
+    //2+ capitals (NAS, SATA, GoPro) that Telex turned into an unattested vowel syllable: keep acronym raw.
+    //Vietnamese acronyms that only changed đ (VĐV, HĐND, BĐS, ĐẮC) stay Vietnamese.
+    if (!asFewCapitals(KeyStates, _stateIndex) && vn == AS_MISSING) {
+        bool vowelChanged = false;
         for (int x = 0; x < _index; x++) {
             char c = asLetterOf(TypingWord[x]);
             if ((c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y') && (TypingWord[x] & (MARK_MASK | TONE_MASK | TONEW_MASK)))
@@ -1700,63 +1847,16 @@ static bool asShouldRestoreToEnglishCore() {
         }
         if (vowelChanged) return true;
     }
-#endif
-    if (en == AS_MISSING && _asApostrophe) {             //a contraction stem: doesn't, isn't, wasn't -> is it "does" + n?
+
+    if (en == AS_MISSING && _asApostrophe) { //a contraction stem: doesn't, isn't -> "does" + n
         size_t n = strlen(raw);
         if (n >= 3 && raw[n - 1] == 'n') { raw[n - 1] = 0; en = asEnglishScore(raw); raw[n - 1] = 'n'; }
     }
-#ifndef AS_RESTORE_UNKNOWN
-#define AS_RESTORE_UNKNOWN 3   //min letters for restoring a word that is neither Vietnamese nor in the English list
-#endif
-#if AS_RESTORE_UNKNOWN > 0
-    //not a Vietnamese syllable and not a known English word either: a foreign word (TestFlight, analytics)
-    if (en == AS_MISSING) {
-        if (vn != AS_MISSING || _stateIndex < AS_RESTORE_UNKNOWN) return false;
-#ifndef AS_UNKNOWN_ALLOW_MODIFIERS
-        //Vietnamese-only modifiers (â ê ô ă ơ ư đ) mean the user was writing Vietnamese: a typo, not a foreign
-        //word. Unless the keys have several vowel groups: no single syllable has that (analytics -> "ânlytics").
-        int vowelGroups = 0;
-        bool inVowel = false;
-        for (int x = 0; x < _stateIndex; x++) {
-            char c = asLetterOf(KeyStates[x]);
-            bool v = c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y';
-            if (v && !inVowel) vowelGroups++;
-            inVowel = v;
-        }
-        if (vowelGroups <= 1)
-            for (int x = 0; x < _index; x++) if (TypingWord[x] & (TONE_MASK | TONEW_MASK)) return false;
-#endif
-        //rare but valid syllables (riệt, chịt) are not in the list: require the spelling rules to fail too
-        bool savedTemp = tempDisableKey;
-        checkSpelling(true);
-        bool invalid = tempDisableKey;
-        tempDisableKey = savedTemp;
-        return invalid;
-    }
-#else
-    if (en == AS_MISSING) return false;
-#endif
-#ifndef AS_VN_EXTREME
-#define AS_VN_EXTREME 99    //an English word this many points more common wins even over a common Vietnamese word
-#endif
-#ifndef AS_TIE_PREV
-#define AS_TIE_PREV 5       //a tie leaning English (3x) goes English right after a clearly English word (D22)
-#endif
-    //word pairs (D30): the reading that follows the previous word more often in real text
-    if ((_asBigramWeight > 0 || _asTrigrams) && en != AS_MISSING && vn != AS_MISSING && _asPrevCount >= 1) {
-        char praw[AS_KEY_LEN], p2raw[AS_KEY_LEN];
-        if (asRawWord(_asPrev[0].raw, _asPrev[0].rawCount, praw)) {
-            int vote = 0;
-            if (_asPrevCount >= 2 && asRawWord(_asPrev[1].raw, _asPrev[1].rawCount, p2raw))
-                vote = asTrigramVote(p2raw, !_asPrev[1].same, praw, !_asPrev[0].same, raw);
-            if (vote == 0) vote = asBigramVote(praw, !_asPrev[0].same, raw);
-            if (vote != 0) return en - vn - vote >= AS_PREFER && (vn < AS_VN_FLOOR || vote <= -AS_PREFER);
-        }
-    }
-    if (en != AS_MISSING && vn != AS_MISSING && en - vn >= AS_TIE_PREV && _asPrevCount >= 1 &&
-        _asPrev[0].same && _asPrev[0].en != AS_MISSING && _asPrev[0].vn == AS_MISSING)
-        return true;   //"video call thí" -> "this"
-    return vn == AS_MISSING || (vn < AS_VN_FLOOR && en - vn >= AS_PREFER) || en - vn >= AS_VN_EXTREME;
+
+    // Release illegal/incomplete Vietnamese spellings (raw -> raw, safe -> safe, world -> world,
+    // email -> email, server -> server, coffee -> coffee, deploy -> deploy).
+    // Structurally valid Vietnamese syllables — even rare ones (moẻ, moè, doé, thí, í) — stay Vietnamese.
+    return !asShownIsLegalVietnamese();
 }
 
 /** Whether to put the word back to the keys typed. A foreign word restored as typed gets back the keys
@@ -1793,8 +1893,8 @@ static bool asHyphenRestore() {
     return vn == AS_MISSING || vn < AS_VN_FLOOR;
 }
 
-/** Puts the raw keys back (like "restore if wrong spelling") and asks for English.
- *  Ambiguous words just before it (look-back) are put back to their keys too. */
+/** Puts the raw keys of the word being ended back (like "restore if wrong spelling").
+ *  Sticky home: earlier words are read-only evidence, so nothing before it is retyped. */
 bool vAutoSwitchPrevRestored = false;        //previous[0] of the next English-word check is a word auto switch put back to English
 Uint32 vAutoSwitchRestoredKeys[MAX_BUFF];   //the keys of the word just put back to English (D35: a later word can look back on it)
 int vAutoSwitchRestoredCount = 0;
@@ -1804,31 +1904,12 @@ static void asRestoreToEnglish(const int& handleCode) {
         memcpy(vAutoSwitchRestoredKeys, KeyStates, _stateIndex * sizeof(Uint32));
         vAutoSwitchRestoredCount = _stateIndex;
     }
-    //how many earlier words follow the switch: consecutive, ambiguous, and fitting in the output buffer.
-    //Not after an acronym (2+ capitals): Vietnamese text is full of them, so they say nothing about the
-    //words before ("bên ASL", "của USA" stay Vietnamese: Tony, D42)
-    int back = 0, newCount = _stateIndex, deleteCount = _index;
-    bool acronym = !asFewCapitals(KeyStates, _stateIndex);
-    while (!acronym && back < _asPrevCount && _asPrev[back].lookbackOk &&
-           newCount + _asPrev[back].rawCount + 1 < MAX_BUFF && deleteCount + _asPrev[back].shownCount + 1 < MAX_BUFF) {
-        newCount += _asPrev[back].rawCount + 1;
-        deleteCount += _asPrev[back].shownCount + 1;
-        back++;
-    }
-    while (back > 0 && _asPrev[back - 1].same) {         //no need to retype unchanged words at the far end
-        back--;
-        newCount -= _asPrev[back].rawCount + 1;
-        deleteCount -= _asPrev[back].shownCount + 1;
-    }
+    //The word is the only thing that moves: previous words were decided when they were typed
+    //(B10 multiword rewrite retired). They stay available as ranking evidence for later words.
+    int shown = _index;
     Uint32 out[MAX_BUFF];
     int n = 0;
     vAutoSwitchUndoCount = 0;
-    for (int b = back - 1; b >= 0; b--) {
-        for (int x = 0; x < _asPrev[b].rawCount; x++) out[n++] = _asPrev[b].raw[x];
-        out[n++] = KEY_SPACE;
-        for (int x = 0; x < _asPrev[b].shownCount; x++) vAutoSwitchUndoData[vAutoSwitchUndoCount++] = _asPrev[b].shown[x];
-        vAutoSwitchUndoData[vAutoSwitchUndoCount++] = KEY_SPACE;
-    }
     for (int x = 0; x < _index && vAutoSwitchUndoCount < MAX_BUFF; x++) {
         vAutoSwitchUndoData[vAutoSwitchUndoCount++] = GET(TypingWord[x]);
     }
@@ -1837,7 +1918,7 @@ static void asRestoreToEnglish(const int& handleCode) {
         out[n++] = KeyStates[i];
     }
     hCode = handleCode;
-    hBPC = deleteCount;
+    hBPC = shown;
     hNCC = n;
     for (int x = 0; x < n; x++) hData[n - 1 - x] = out[x];
     _index = _stateIndex;
@@ -1857,9 +1938,11 @@ static bool asIsSwitchBreak(const vKeyEvent& event, const Uint16& data, const Ui
 
 /** Everything the engine keeps between keys, so a word can be replayed on a scratch session. */
 struct AsEngineState {
-    Uint32 word[MAX_BUFF], states[MAX_BUFF];
+    Uint32 word[MAX_BUFF], states[MAX_BUFF], doubleTail[MAX_BUFF];
     Byte index, stateIndex;
-    bool tempDisable, useSpellingBefore, wordStartOk, statesLost;
+    bool tempDisable, useSpellingBefore, wordStartOk, statesLost, toneEscape;
+    bool explicitEdit, importedWord, doubleActive;
+    int doubleTailN;
     int dropN; int dropPos[AS_MAX_DROPS]; Uint32 dropKey[AS_MAX_DROPS];
     int spaceCount, checkSpelling, language;
     vector<Uint32> longWord, special, statesData;
@@ -1870,8 +1953,12 @@ struct AsEngineState {
 static void asSaveState(AsEngineState& st) {
     memcpy(st.word, TypingWord, sizeof(TypingWord));
     memcpy(st.states, KeyStates, sizeof(KeyStates));
+    memcpy(st.doubleTail, _asDoubleTail, sizeof(_asDoubleTail));
     st.index = _index; st.stateIndex = _stateIndex; st.statesLost = _statesLost;
     st.tempDisable = tempDisableKey; st.useSpellingBefore = _useSpellCheckingBefore;
+    st.toneEscape = _toneEscape;
+    st.explicitEdit = _explicitEdit; st.importedWord = _importedWord;
+    st.doubleActive = _asDoubleActive; st.doubleTailN = _asDoubleTailN;
     st.wordStartOk = _asWordStartOk;
     st.dropN = _asDropN; memcpy(st.dropPos, _asDropPos, sizeof(_asDropPos)); memcpy(st.dropKey, _asDropKey, sizeof(_asDropKey));
     st.spaceCount = _spaceCount; st.checkSpelling = vCheckSpelling;
@@ -1886,8 +1973,12 @@ static void asSaveState(AsEngineState& st) {
 static void asRestoreState(AsEngineState& st) {
     memcpy(TypingWord, st.word, sizeof(TypingWord));
     memcpy(KeyStates, st.states, sizeof(KeyStates));
+    memcpy(_asDoubleTail, st.doubleTail, sizeof(_asDoubleTail));
     _index = st.index; _stateIndex = st.stateIndex; _statesLost = st.statesLost;
     tempDisableKey = st.tempDisable; _useSpellCheckingBefore = st.useSpellingBefore;
+    _toneEscape = st.toneEscape;
+    _explicitEdit = st.explicitEdit; _importedWord = st.importedWord;
+    _asDoubleActive = st.doubleActive; _asDoubleTailN = st.doubleTailN;
     _asWordStartOk = st.wordStartOk;
     _asDropN = st.dropN; memcpy(_asDropPos, st.dropPos, sizeof(_asDropPos)); memcpy(_asDropKey, st.dropKey, sizeof(_asDropKey));
     _spaceCount = st.spaceCount; vCheckSpelling = st.checkSpelling;
@@ -1943,6 +2034,164 @@ static bool asFewCapitals(const Uint32* keys, const int& count) {
     return capitals < 2;   //USA, EST, IRS, camelCase: acronyms and identifiers stay as typed
 }
 
+/*---- Conservative typo repair (T4) ------------------------------------------------------------------------
+ * A word that is not a legal Vietnamese spelling can still be the syllable the user meant, typed without its
+ * marks ("tieng" for "tiếng"). Candidates come from the bundled Vietnamese word list through an accent-fold
+ * index: tone letter, doubled vowel (aa/ee/oo), dd and the w modifier removed. Each candidate is replayed as
+ * raw keys through this same engine, so tone placement and rendering stay engine work. A repair is applied
+ * only at a word break, only to structurally invalid input, and only when one reading is clearly the
+ * strongest; every other word keeps its current behaviour.
+ */
+#ifndef AS_REPAIR_MARGIN
+#define AS_REPAIR_MARGIN 20     //the best reading must be 100x more frequent than the runner-up (scores are 10*log10 per million)
+#endif
+#ifndef AS_REPAIR_MIN_LETTERS
+#define AS_REPAIR_MIN_LETTERS 3
+#endif
+
+/** Plain letters of a Telex key: the tone letter, doubled vowels (aa/ee/oo), dd and the w modifier removed. */
+static void asFoldKey(const char* key, char* out, int& n) {
+    n = 0;
+    int len = (int)strlen(key);
+    for (int x = 0; x < len; x++) {
+        char c = key[x];
+        if (c == 'w') {
+            if (n > 0 && x > 0 && key[x - 1] != 'w' && (out[n - 1] == 'a' || out[n - 1] == 'o' || out[n - 1] == 'u')) continue;
+            out[n++] = 'u';                                        //a lone w types ư
+            continue;
+        }
+        if (x + 1 < len && key[x + 1] == c && (c == 'a' || c == 'e' || c == 'o' || c == 'd')) { out[n++] = c; x++; continue; }
+        if (x == len - 1 && (c == 's' || c == 'f' || c == 'r' || c == 'x' || c == 'j')) continue;   //the tone key
+        out[n++] = c;
+    }
+}
+
+static Uint16 _asFoldOrder[kAutoSwitchVnCount];   //dictionary indices ordered by folded key (built once)
+static Uint16* _asFoldIndex = NULL;
+static int asFoldIndexAt(const Uint16& i, char* out) {
+    int n;
+    asFoldKey(kAutoSwitchVnWords + kAutoSwitchVnOffsets[i], out, n);
+    out[n] = 0;
+    return n;
+}
+static int asCompareFoldIndex(const void* a, const void* b) {
+    char fa[AS_KEY_LEN], fb[AS_KEY_LEN];
+    Uint16 ia = *(const Uint16*)a, ib = *(const Uint16*)b;
+    asFoldIndexAt(ia, fa); asFoldIndexAt(ib, fb);
+    int c = strcmp(fa, fb);
+    return c ? c : (ia < ib ? -1 : (ia > ib ? 1 : 0));
+}
+static void asBuildFoldIndex() {
+    if (_asFoldIndex) return;
+    static_assert(kAutoSwitchVnCount <= 65535, "fold index entries are 16-bit");
+    _asFoldIndex = _asFoldOrder;
+    for (int x = 0; x < kAutoSwitchVnCount; x++) _asFoldIndex[x] = (Uint16)x;
+    qsort(_asFoldIndex, kAutoSwitchVnCount, sizeof(Uint16), asCompareFoldIndex);
+}
+/** [lo, hi) in _asFoldIndex of the entries that fold to this key. */
+static void asFoldRange(const char* fold, int& lo, int& hi) {
+    char f[AS_KEY_LEN];
+    int a = 0, b = kAutoSwitchVnCount;
+    while (a < b) { int m = (a + b) >> 1; asFoldIndexAt(_asFoldIndex[m], f); if (strcmp(f, fold) < 0) a = m + 1; else b = m; }
+    lo = a;
+    a = 0; b = kAutoSwitchVnCount;
+    while (a < b) { int m = (a + b) >> 1; asFoldIndexAt(_asFoldIndex[m], f); if (strcmp(f, fold) <= 0) a = m + 1; else b = m; }
+    hi = a;
+}
+static Uint32 asLetterKeyOf(char c) {
+    static const Uint16 k[26] = {KEY_A,KEY_B,KEY_C,KEY_D,KEY_E,KEY_F,KEY_G,KEY_H,KEY_I,KEY_J,KEY_K,KEY_L,KEY_M,
+                                 KEY_N,KEY_O,KEY_P,KEY_Q,KEY_R,KEY_S,KEY_T,KEY_U,KEY_V,KEY_W,KEY_X,KEY_Y,KEY_Z};
+    return (c >= 'a' && c <= 'z') ? k[c - 'a'] : 0;
+}
+
+/** At a word break: put the one clearly strongest Vietnamese reading of an illegal spelling on screen.
+ *  Returns true when it wrote the fix (and filled the undo payload). */
+static bool asRepairTypo(const int& handleCode) {
+    if (!asEnabled() || !_asWordStartOk) return false;      //identifier/URL context: never a word to repair
+    if (_toneEscape) return false;                          //an explicit scope escape (awss -> ăs)
+    if (!wordFitsBuffer() || _index < AS_REPAIR_MIN_LETTERS || _stateIndex < _index) return false;
+    if (!asFewCapitals(KeyStates, _stateIndex)) return false;   //acronyms and identifiers stay as typed
+    asInitLetters();
+    char shown[AS_KEY_LEN];
+    int shownN = 0;
+    bool hasVowel = false;
+    for (int x = 0; x < _index; x++) {
+        char c = asLetterOf(TypingWord[x]);
+        if (c == 0 || shownN + 1 >= AS_KEY_LEN) return false;   //symbols, digits, long words: not a repair
+        shown[shownN++] = c;
+        if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y') hasVowel = true;
+    }
+    shown[shownN] = 0;
+    if (!hasVowel) return false;                            //a consonant-only token (dc, dt) is never a syllable
+    char last = shown[shownN - 1];
+    if (last == 's' || last == 'f' || last == 'r' || last == 'x' || last == 'j') return false;
+    if (asShownIsLegalVietnamese()) return false;           //B7: a legal reading always stays
+    char raw[AS_KEY_LEN];
+    if (!asRawWord(KeyStates, _stateIndex, raw)) return false;
+    if (asEnglishScore(raw) != AS_MISSING || asEnglishScore(shown) != AS_MISSING) return false;
+    //A mark that already applied (tone, ^, horn/breve, đ) is the user's own choice: only a word
+    //typed as plain letters can be missing its marks. ("nghiepf" already shows "nghièp".)
+    char wordKey[AS_KEY_LEN];
+    bool transformed = false;
+    if (asWordKey(wordKey, transformed) && transformed) return false;
+    //A capital on the first letter is sentence case and stays ("Tiep" -> "Tiếp"); a capital anywhere
+    //else ("tIep") is odd enough that the letters stay as typed.
+    bool capFirst = (KeyStates[0] & CAPS_MASK) != 0;
+    if (!capFirst) {
+        for (int x = 1; x < _stateIndex; x++) if (KeyStates[x] & CAPS_MASK) return false;
+    }
+
+    asBuildFoldIndex();
+    int lo, hi;
+    asFoldRange(shown, lo, hi);
+    if (lo >= hi) return false;
+    int best = AS_MISSING, second = AS_MISSING;
+    Uint32 bestChars[MAX_BUFF];
+    int bestCount = 0;
+    for (int x = lo; x < hi; x++) {
+        const char* key = kAutoSwitchVnWords + kAutoSwitchVnOffsets[_asFoldIndex[x]];
+        int n = (int)strlen(key);
+        if (n == 0 || n >= AS_KEY_LEN) continue;
+        Uint32 keys[AS_KEY_LEN];
+        bool ok = true;
+        for (int y = 0; y < n && ok; y++) ok = (keys[y] = asLetterKeyOf(key[y])) != 0;
+        if (!ok) continue;
+        Uint32 result[MAX_BUFF];
+        int count = 0;
+        int vn = asReplay(keys, n, result, count);
+        if (vn == AS_MISSING || count <= 0) continue;
+        if (count == _index) {                              //the reading is what is already on screen
+            bool same = true;
+            for (int y = 0; y < count && same; y++) same = GET(TypingWord[y]) == result[y];
+            if (same) continue;
+        }
+        bool sameAsBest = bestCount == count;
+        for (int y = 0; y < count && sameAsBest; y++) sameAsBest = bestChars[y] == result[y];
+        if (sameAsBest) { if (vn > best) best = vn; continue; }   //two keys, one reading
+        if (vn > best) {
+            second = best;
+            best = vn;
+            bestCount = count;
+            for (int y = 0; y < count; y++) bestChars[y] = result[y];
+        } else if (vn > second) second = vn;
+    }
+    if (best < AS_VN_FLOOR) return false;                   //a repair must be a common word, not a rarity
+    if (best - second < AS_REPAIR_MARGIN) return false;     //ambiguous: the typed letters stay
+
+    vAutoSwitchUndoCount = 0;
+    for (int x = 0; x < _index && vAutoSwitchUndoCount < MAX_BUFF; x++)
+        vAutoSwitchUndoData[vAutoSwitchUndoCount++] = GET(TypingWord[x]) | (TypingWord[x] & CAPS_MASK);
+    hCode = handleCode;
+    hBPC = (Byte)_index;
+    hNCC = (Byte)bestCount;
+    for (int x = 0; x < bestCount; x++) hData[bestCount - 1 - x] = bestChars[x] | (capFirst && x == 0 ? CAPS_MASK : 0);
+    for (int x = 0; x < bestCount; x++) TypingWord[x] = bestChars[x] | (capFirst && x == 0 ? CAPS_MASK : 0);
+    _index = (Byte)bestCount;
+    _asPrevCount = 0;
+    vAutoSwitchRequest = 0;      //the platform keeps the pre-repair word for one Backspace
+    return true;
+}
+
 bool vAutoSwitchCheckEnglishWord(const Uint32* keys, const int& count,
                                  const Uint32* const* previous, const int* previousCounts, const int& previousN) {
     if (!asEnabled() || count < 2 || count >= MAX_BUFF - 1) return false;
@@ -1977,6 +2226,8 @@ bool vAutoSwitchCheckEnglishWord(const Uint32* keys, const int& count,
         if (capVote <= -AS_CAP_MARGIN) return false;
     }
     if (vn == AS_MISSING || !(en == AS_MISSING || capVote >= AS_CAP_MARGIN || (en < AS_EN_FLOOR && vn - en + pairVote >= AS_PREFER))) return false;
+    //A doubled letter that escaped to one letter (ww -> w) is literal, not an English word.
+    if (count == 2 && (keys[0] & ~CAPS_MASK) == (keys[1] & ~CAPS_MASK) && resultCount == 1) return false;
 #ifndef AS_CAPS_VN_FLOOR
 #define AS_CAPS_VN_FLOOR 15   //all capitals convert only to a common syllable (IRS stays, not "Í"): D23, D27
 #endif
@@ -2109,20 +2360,30 @@ void vKeyHandleEvent(const vKeyEvent& event,
         
         _asApostrophe = data == KEY_QUOTE && capsStatus != 1;
         //after a space the word was already checked at the space: a later ( . , etc. must not reach back over the space
-        //("zẻo" space "(" gave "zzero(", D53; same as the hyphen in D52)
-        bool asSwitch = (asIsSwitchBreak(event, data, capsStatus, otherControlKey) && _spaceCount == 0 && asShouldRestoreToEnglish()) ||
-                        (data == KEY_MINUS && capsStatus != 1 && !otherControlKey && _spaceCount == 0 && asHyphenRestore());   //a hyphen after a space isn't part of the word ("wr -" gave "wr wr-", D52)
-        _asApostrophe = false;
-        if (asSwitch) {
-            asRestoreToEnglish(vRestoreAndStartNewSession); //auto switch: an English word typed in Vietnamese mode
-        } else if (vRestoreIfWrongSpelling && isWordBreak(event, state, data)) { //restore key if wrong spelling with break-key
-            if (!tempDisableKey && vCheckSpelling) {
-                checkSpelling(true); //force check spelling
+        bool atBreak = asIsSwitchBreak(event, data, capsStatus, otherControlKey) && _spaceCount == 0;
+        if (_asDoubleActive && _spaceCount == 0) {
+            _asDoubleActive = false;
+            if (atBreak && vAutoSwitchFixDoubledKey(_asDoubleTail, _asDoubleTailN)) {
+                hCode = vRestoreAndStartNewSession;
+            } else {
+                _asDoubleCount = 0;
             }
-            if (tempDisableKey && !checkRestoreIfWrongSpelling(vRestoreAndStartNewSession)) {
-                hCode = vDoNothing;
+            _asDoubleTailN = 0;
+        } else {
+            bool asSwitch = (atBreak && asShouldRestoreToEnglish()) ||
+                            (data == KEY_MINUS && capsStatus != 1 && !otherControlKey && _spaceCount == 0 && asHyphenRestore());
+            if (asSwitch) {
+                asRestoreToEnglish(vRestoreAndStartNewSession);
+            } else if (vRestoreIfWrongSpelling && isWordBreak(event, state, data)) {
+                if (!tempDisableKey && vCheckSpelling) {
+                    checkSpelling(true);
+                }
+                if (tempDisableKey && !checkRestoreIfWrongSpelling(vRestoreAndStartNewSession)) {
+                    hCode = vDoNothing;
+                }
             }
         }
+        _asApostrophe = false;
         
         _isCharKeyCode = state == KeyDown && std::find(_charKeyCode.begin(), _charKeyCode.end(), data) != _charKeyCode.end();
         if (!_isCharKeyCode) { //clear all line cache
@@ -2151,20 +2412,30 @@ void vKeyHandleEvent(const vKeyEvent& event,
                          (data == KEY_9 && capsStatus == 1) || data == KEY_LEFT_BRACKET || data == KEY_QUOTE;
     } else if (data == KEY_SPACE) {
         _afterDigit = false;
-        if (!tempDisableKey && vCheckSpelling) {
-            checkSpelling(true); //force check spelling
-        }
-        if (asShouldRestoreToEnglish()) { //auto switch: an English word typed in Vietnamese mode
-            asRestoreToEnglish(vRestore);
-            _spaceCount++;
-        } else if (vRestoreIfWrongSpelling && tempDisableKey) { //restore key if wrong spelling
-            if (!checkRestoreIfWrongSpelling(vRestore)) {
+        if (_asDoubleActive && _spaceCount == 0) {
+            _asDoubleActive = false;
+            if (!vAutoSwitchFixDoubledKey(_asDoubleTail, _asDoubleTailN)) {
+                _asDoubleCount = 0;
                 hCode = vDoNothing;
             }
+            _asDoubleTailN = 0;
             _spaceCount++;
-        } else { //do nothing with SPACE KEY
-            hCode = vDoNothing;
-            _spaceCount++;
+        } else {
+            if (!tempDisableKey && vCheckSpelling) {
+                checkSpelling(true); //force check spelling
+            }
+            if (asShouldRestoreToEnglish()) { //release illegal / EN-only guest word
+                asRestoreToEnglish(vRestore);
+                _spaceCount++;
+            } else if (vRestoreIfWrongSpelling && tempDisableKey) { //restore key if wrong spelling
+                if (!checkRestoreIfWrongSpelling(vRestore)) {
+                    hCode = vDoNothing;
+                }
+                _spaceCount++;
+            } else { //do nothing with SPACE KEY
+                hCode = vDoNothing;
+                _spaceCount++;
+            }
         }
         //look-back memory: only words separated by a single space count
         if (hCode == vDoNothing && _spaceCount == 1) asRememberWord(); else if (_spaceCount > 1) _asPrevCount = 0;
@@ -2240,6 +2511,20 @@ void vKeyHandleEvent(const vKeyEvent& event,
             saveSpecialChar();
         }
 
+        // Explicit z peel key: runs BEFORE tempDisableKey.
+        // Peels tone -> vowel shape (â/ă/ê/ô/ơ/ư) -> đ, never enters KeyStates, protects word at boundary.
+        if (IS_KEY_Z(data) && _index > 0) {
+            if (peelByZ()) {
+                _explicitEdit = true;
+                _asDoubleActive = false;
+                _asDoubleCount = 0;
+                _asDoubleTailN = 0;
+                tempDisableKey = false;
+                hExt = 3;
+                return;
+            }
+        }
+
         insertState(data, _isCaps); //save state
         
         if (!IS_SPECIALKEY(data) || tempDisableKey) { //do nothing
@@ -2247,21 +2532,23 @@ void vKeyHandleEvent(const vKeyEvent& event,
             hBPC = 0;
             hNCC = 0;
             hExt = 3; //normal key
+            if (_asDoubleActive && _asDoubleTailN < MAX_BUFF - 2) {
+                _asDoubleTail[_asDoubleTailN++] = data | (_isCaps ? CAPS_MASK : 0);
+            }
             insertKey(data, _isCaps);
+            if (_asDoubleActive) tempDisableKey = true;
         } else { //check and update key
             //restore state
             hCode = vDoNothing;
             hExt = 3; //normal key
             handleMainKey(data, _isCaps);
-            //auto switch: the same tone key pressed twice undoes the tone, a strong sign of English
-            if (hCode == vRestore && asEnabled() && IS_MARK_KEY(data)) {
-                vAutoSwitchRequest = 0;
-                //Switching to English: put the whole word back to the keys typed, not just the undone tone
-                //("tomorr", not "tômrr"). The second press is added after these by the caller (vRestore).
-                //Like other Telex input methods the first press goes ("ver"), unless both make an English word
-                //already ("err", "boss"); the end of the word decides for good (D19, vAutoSwitchFixDoubledKey).
-                if (_stateIndex >= 2 && wordFitsBuffer()) {   //a longer word gets the plain Telex undo
-                    int first = -1;                                  //the press that set the tone
+            bool hasVowelTransform = false;
+            for (int x = 0; x < _index; x++) if (TypingWord[x] & (TONE_MASK | TONEW_MASK)) hasVowelTransform = true;
+            if (hCode == vRestore && IS_MARK_KEY(data) && hasVowelTransform) _toneEscape = true;
+            if (hCode == vRestore && asEnabled() && IS_MARK_KEY(data) && !hasVowelTransform) {
+                // Keep doubled-tone resolution inside the current word (no modal English switch).
+                if (_stateIndex >= 2 && wordFitsBuffer()) {
+                    int first = -1;
                     for (int x = _stateIndex - 2; x >= 0; x--)
                         if ((KeyStates[x] & CHAR_MASK) == data) { first = x; break; }
                     char raw[AS_KEY_LEN];
@@ -2271,7 +2558,11 @@ void vKeyHandleEvent(const vKeyEvent& event,
                     hNCC = 0;
                     for (int x = _stateIndex - 2; x >= 0; x--)
                         if (both || x != first) hData[hNCC++] = KeyStates[x];
-                    //remember the word for the end-of-word decision
+                    _index = 0;
+                    for (int x = 0; x < _stateIndex - 1; x++)
+                        if (both || x != first) TypingWord[_index++] = KeyStates[x];
+                    _asDoubleActive = true;
+                    _asDoubleTailN = 0;
                     _asDoubleCount = _stateIndex;
                     _asDoubleFirst = first;
                     _asDoubleBoth = both;
@@ -2280,9 +2571,8 @@ void vKeyHandleEvent(const vKeyEvent& event,
             }
         }
 
-        if (!IS_KEY_D(data)) {
+        if (!IS_KEY_D(data) && !_asDoubleActive) {
             //moving the tone onto a just-added ư ("ís" + w -> "iứ"): that ư isn't on screen yet, so one fewer to delete
-            //(it took the space before the word: "ab isw" gave "abiứ", D52)
             if (hCode == vDoNothing || _appendedStandalone) {
                 checkGrammar(-1);
             } else {
@@ -2292,7 +2582,8 @@ void vKeyHandleEvent(const vKeyEvent& event,
         
         if (hCode == vRestore) {
             insertKey(data, _isCaps);
-            if (_stateIndex > 0 && vAutoSwitchRequest != 0) {
+            if (_asDoubleActive) tempDisableKey = true;
+            if (_stateIndex > 0 && !_asDoubleActive) {
                 if (_asDropN == AS_MAX_DROPS) { memmove(_asDropPos, _asDropPos + 1, sizeof(int) * (AS_MAX_DROPS - 1)); memmove(_asDropKey, _asDropKey + 1, sizeof(Uint32) * (AS_MAX_DROPS - 1)); _asDropN--; }
                 _asDropPos[_asDropN] = _stateIndex - 1; _asDropKey[_asDropN] = KeyStates[_stateIndex - 1]; _asDropN++;
             }
@@ -2337,13 +2628,21 @@ bool vAutoSwitchFixDoubledKey(const Uint32* keys, const int& count) {
     const Uint32* fixed;
     int fixedCount;
     if (_asDoubleBoth && !enFull && enSingle) { fixed = single; fixedCount = m; }            //"mixx" -> "mix"
-    else if (!_asDoubleBoth && enFull && !enSingle) { fixed = full; fixedCount = total; }   //"terible" -> "terrible"
-    else if (!_asDoubleBoth && !enSingle && !asFewCapitals(full, total)) { fixed = full; fixedCount = total; }   //ASUS, not "AUS"
+    else if (!_asDoubleBoth && enFull && !enSingle) { fixed = full; fixedCount = total; }   //"terible" -> "terrible", "cofee" -> "coffee"
+    else if (!_asDoubleBoth && !enSingle && _asDoubleFirst >= 0 && _asDoubleFirst < n - 2 && total >= 3) {
+        // Non-adjacent doubled tone key separated by other letters (asus/Asus/ASUS): restore full raw spelling.
+        fixed = full; fixedCount = total;
+    }
+    else if (!_asDoubleBoth && !enSingle && !asFewCapitals(full, total)) {
+        int caps = 0; for (int x = 0; x < total; x++) if (full[x] & CAPS_MASK) caps++;
+        if (caps < 2) return false;
+        fixed = full; fixedCount = total;
+    }
     else return false;
     if (fixedCount < 1) return false;
-    vAutoSwitchUndoCount = 0;   //Backspace right after puts back what was on screen
+    vAutoSwitchUndoCount = 0;
     for (int x = 0; x < shownCount; x++) vAutoSwitchUndoData[vAutoSwitchUndoCount++] = shown[x];
-    hCode = vRestore;          //platform sends the new text, then the break key itself
+    hCode = vRestore;
     hBPC = (Byte)shownCount;
     hNCC = (Byte)fixedCount;
     hExt = 3;

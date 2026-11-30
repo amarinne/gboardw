@@ -46,9 +46,22 @@ extern "C" JNIEXPORT void JNICALL Java_com_ez_gboardw_engine_NativeEngine_resetN
     if (!driver) driver=std::make_unique<VikeyDriver>();
     driver->autoSwitch=true;
     driver->pauseAfterManual=0;
+    vRestoreIfWrongSpelling=1;
     vLanguage=1;
     vSetCheckSpelling();
     driver->resetContext();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_ez_gboardw_engine_NativeEngine_importWordNative(JNIEnv* env, jclass, jstring word) {
+    if (!driver) driver = std::make_unique<VikeyDriver>();
+    if (!word) return JNI_FALSE;
+    jsize len = env->GetStringLength(word);
+    if (len <= 0 || len >= MAX_BUFF) return JNI_FALSE;
+    const jchar* chars = env->GetStringChars(word, nullptr);
+    if (!chars) return JNI_FALSE;
+    bool ok = vImportVisibleWord(reinterpret_cast<const Uint16*>(chars), static_cast<int>(len));
+    env->ReleaseStringChars(word, chars);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_ez_gboardw_engine_NativeEngine_pressNative(JNIEnv* env,jclass,jchar c) {
@@ -64,7 +77,6 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_ez_gboardw_engine_NativeEngine_pre
     }
     std::u16string packed;
     packed.push_back(static_cast<char16_t>(edit.deleteCount));
-    packed.push_back(edit.languageChanged?1:0);
     packed+=edit.text;
     return env->NewString(reinterpret_cast<const jchar*>(packed.data()),static_cast<jsize>(packed.size()));
 }

@@ -4,10 +4,9 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 
-/** Accepts methods already qualified by the artifact-bound resolver. Does no discovery. */
 public final class CallbackHost {
     private final Object callback;
-    private final Method begin, compose, commit;
+    private final Method begin;
 
     public CallbackHost(Object callback, Method begin, Method compose, Method commit) {
         check(callback, begin);
@@ -16,8 +15,6 @@ public final class CallbackHost {
         if (compose.equals(commit)) throw new IllegalArgumentException("Distinct callbacks required");
         this.callback = callback;
         this.begin = begin;
-        this.compose = compose;
-        this.commit = commit;
     }
 
     private static void check(Object receiver, Method method, Class<?>... parameters) {
@@ -29,12 +26,8 @@ public final class CallbackHost {
         method.setAccessible(true);
     }
 
-    public void begin() { invoke(begin); }
-    public void compose(String text) { invoke(compose, text); }
-    public void commit(String text) { invoke(commit, text); }
-
-    private void invoke(Method method, Object... arguments) {
-        try { method.invoke(callback, arguments); }
+    public void begin() {
+        try { begin.invoke(callback); }
         catch (InvocationTargetException error) {
             Throwable cause = error.getCause();
             if (cause instanceof RuntimeException runtime) throw runtime;

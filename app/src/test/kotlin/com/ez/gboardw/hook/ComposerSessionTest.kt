@@ -19,14 +19,16 @@ interface FakeComposer {
 }
 class FakeCallback : GuardedHost.Editor {
     val connection = Any()
-    override fun read() = GuardedHost.Snapshot(connection,text().length,text().length,text(),"")
-    override fun replace(before: Int, value: String) { check(pending.isEmpty()); committed = committed.dropLast(before) + value; writes++ }
-    override fun compose(value: String) = replace(value)
-    override fun commit(value: String) = insert(value)
-    var committed = ""; var pending = ""; var writes = 0; var clears = 0
+    override fun read(): GuardedHost.Snapshot { reads++; return GuardedHost.Snapshot(connection,text().length,text().length,text(),"") }
+    override fun replace(before: Int, value: String) {
+        if (failCompose) throw NoSuchMethodError("Host changed before writing")
+        check(pending.isEmpty()); committed = committed.dropLast(before) + value; writes++; afterCompose?.invoke()
+    }
+    var committed = ""; var pending = ""; var writes = 0; var clears = 0; var begins = 0; var reads = 0
+    var failCompose = false
     var afterCompose: (() -> Unit)? = null
     var afterBegin: (() -> Unit)? = null
-    override fun begin() { afterBegin?.invoke() }
+    override fun begin() { begins++; afterBegin?.invoke() }
     fun replace(text: String) { pending = text; writes++; afterCompose?.invoke() }
     fun insert(text: String) { committed += text; pending = ""; writes++ }
     fun clear() { clears++ }
@@ -36,7 +38,8 @@ class FakeManager {
     @JvmField var active: FakeComposer? = null
     @JvmField val callback = FakeCallback()
     var retired = 0
-    fun select(composer: FakeComposer) { active = composer }
+    var rejectSelection = false
+    fun select(composer: FakeComposer) { check(!rejectSelection); active = composer }
     fun retire(composer: FakeComposer) { if (active === composer) active = null; retired++ }
     fun resetAll() { val previous = active; if(previous != null) { previous.reset(); retire(previous) } }
 }
@@ -75,8 +78,6 @@ class ComposerSessionTest {
         return ComposerSession(Any(),manager,Access(methods,fields)) { callbacks ->
             GuardedHost(object : GuardedHost.Editor by manager.callback {
                 override fun begin() = callbacks.begin()
-                override fun compose(value: String) = callbacks.compose(value)
-                override fun commit(value: String) = callbacks.commit(value)
             })
         } to manager
     }
@@ -88,14 +89,50 @@ class ComposerSessionTest {
         if (!result) manager.retire(composer)
         return result
     }
-    @Test fun pressEventsUseRealEngineThroughTheSelectedProxyAndClearSuggestions() {
+    @Test fun aSelectionFailureAfterWritingDoesNotReplayTheKeyOrBlockStockTyping() {
+        val (session,manager) = fixture()
+        manager.rejectSelection = true
+        assertTrue(dispatch(session,manager,key('a')))
+        assertEquals("a",manager.callback.text())
+        assertNull(manager.active)
+        assertNull(session.overrideAccept(key('s')))
+        assertNull(session.beforeDispatch(key('s')))
+        val (next,nextManager) = fixture()
+        assertTrue(dispatch(next,nextManager,key('a')))
+        session.abandon()
+        for (c in "as") assertTrue(dispatch(next,nextManager,key(c)))
+        assertEquals("ấ",nextManager.callback.text())
+    }
+    @Test fun aHostLinkageFailureAfterWritingDoesNotEscapeOrReplayTheKey() {
+        for (selected in listOf(false,true)) {
+            val (session,manager) = fixture()
+            if (selected) assertTrue(dispatch(session,manager,key('b')))
+            manager.callback.afterCompose = { throw NoSuchMethodError("Host changed") }
+            assertTrue(dispatch(session,manager,key('a')))
+            assertEquals(if (selected) "ba" else "a",manager.callback.text())
+            assertNull(manager.active)
+            assertNull(session.overrideAccept(key('s')))
+        }
+    }
+    @Test fun deletingTheEnglishWordRetiresItsGuessAndVietnameseCanStartAgain() {
+        val (session,manager) = fixture()
+        manager.callback.committed = "prefix 🙂 "
+        for (c in "safe aa\b") assertTrue(dispatch(session,manager,key(c)))
+        assertEquals("prefix 🙂 safe ",manager.callback.text())
+        assertFalse(session.historyRetained)
+        assertNull(manager.active)
+        for (c in "aas ") assertTrue(dispatch(session,manager,key(c)))
+        assertEquals("prefix 🙂 safe ấ ",manager.callback.committed)
+        assertEquals("",manager.callback.pending)
+    }
+    @Test fun pressEventsUseRealEngineThroughTheSelectedProxyAndKeepSuggestions() {
         val (session,manager) = fixture()
         for (c in "buwosng ") {
             assertEquals(true,session.overrideAccept(key(c)))
             assertTrue(dispatch(session,manager,key(c)))
         }
         assertEquals("bướng ",manager.callback.text())
-        assertEquals(8,manager.callback.clears)
+        assertEquals(0,manager.callback.clears)
         assertEquals(8,session.executions)
     }
     @Test fun downAndUpEventsDoNotTypeOrRetirePendingComposition() {
@@ -118,8 +155,8 @@ class ComposerSessionTest {
         assertEquals(writes,manager.callback.writes)
         assertNull(manager.active)
         manager.callback.committed += manager.callback.pending; manager.callback.pending = ""
-        dispatch(session,manager,key('s'))
-        assertEquals("bướngs",manager.callback.text())
+        dispatch(session,manager,key('f'))
+        assertEquals("bường",manager.callback.text())
     }
     @Test fun unsupportedPayloadCommitsAndPassesTheOriginalEventOnce() {
         val (session,manager) = fixture()
@@ -159,8 +196,8 @@ class ComposerSessionTest {
         assertEquals("",manager.callback.pending)
         assertFalse((session.proxy as FakeComposer).pending())
         dispatch(session,manager,key('b'))
-        assertEquals("â â ",manager.callback.committed)
-        assertEquals("b",manager.callback.pending)
+        assertEquals("â â b",manager.callback.committed)
+        assertEquals("",manager.callback.pending)
         session.finish()
         assertEquals("â â b",manager.callback.committed)
     }
@@ -184,11 +221,42 @@ class ComposerSessionTest {
             assertEquals(executions + 1,session.executions)
             assertTrue(session.historyRetained)
             assertTrue(session.isOurs())
-            // The next word still starts its own composing region.
+            // The host must receive no composing span while Telex continues.
             assertTrue(dispatch(session,manager,key('a')))
             assertEquals("â bướng${symbol}a",manager.callback.text())
-            assertEquals("a",manager.callback.pending)
+            assertEquals("",manager.callback.pending)
         }
+    }
+    @Test fun backspacePeelChainThroughTheSession() {
+        val (session,manager) = fixture()
+        for (c in "ddawcs") assertTrue(dispatch(session,manager,key(c)))
+        assertEquals("đắc",manager.callback.text())
+        // Explicit z peels tone -> vowel shape -> đ -> literal z.
+        for (step in listOf("đăc","đac","dac","dacz")) {
+            assertTrue(dispatch(session,manager,key('z')))
+            assertEquals(step,manager.callback.text())
+        }
+        // Backspace always deletes one whole visible character.
+        for (step in listOf("dac","da","d","")) {
+            assertTrue(dispatch(session,manager,key('\b')))
+            assertEquals(step,manager.callback.text())
+        }
+    }
+    @Test fun identifierSegmentsStayLiteralThroughTheSession() {
+        val (session,manager) = fixture()
+        for (c in "obj") assertTrue(dispatch(session,manager,key(c)))
+        assertTrue(session.beforeHostHandle(key('.')))
+        assertEquals("obj.",manager.callback.text())
+        // Literal keys are consumed and written as-is, so stock Telex cannot
+        // compose the segment (dir must not become dỉ).
+        for (c in "dir") assertTrue(dispatch(session,manager,key(c)))
+        assertEquals("obj.dir",manager.callback.text())
+        // The closing space is handed to stock, which inserts it.
+        assertFalse(session.beforeHostHandle(key(' ')))
+        manager.callback.insert(" ")
+        for (c in "aays") assertTrue(dispatch(session,manager,key(c)))
+        assertTrue(session.beforeHostHandle(key(' ')))
+        assertEquals("obj.dir ấy ",manager.callback.text())
     }
     @Test fun earlySeparatorCommitKeepsBackspaceUndoAndTelexContinuation() {
         val (session,manager) = fixture()
@@ -196,11 +264,42 @@ class ComposerSessionTest {
         assertTrue(session.beforeHostHandle(key(' ')))
         assertEquals("bộ source vây ",manager.callback.text())
         assertTrue(dispatch(session,manager,key('\b')))
-        assertEquals("bộ source vaay",manager.callback.text())
+        assertEquals("bộ source vây",manager.callback.text())
         assertTrue(dispatch(session,manager,key('j')))
         assertTrue(session.beforeHostHandle(key(' ')))
         assertEquals("bộ source vậy ",manager.callback.committed)
         assertEquals("",manager.callback.pending)
+    }
+    @Test fun aRetiredSessionCannotCreateAComposerFromAStaleDispatch() {
+        for (mode in listOf("finish","abandon")) {
+            val (session,manager) = fixture()
+            if (mode == "finish") session.finish() else session.abandon()
+            assertFalse((session.proxy as FakeComposer).event(key('a')))
+            assertEquals(0,manager.callback.writes)
+            assertEquals("",manager.callback.text())
+            assertFalse(session.interested(key('a')))
+            assertEquals(0,manager.callback.writes)
+        }
+        // Also after real typing and retirement, stale calls write nothing.
+        val (session,manager) = fixture()
+        for (c in "ca") assertTrue(dispatch(session,manager,key(c)))
+        session.finish(); session.abandon()
+        val writes = manager.callback.writes
+        assertFalse((session.proxy as FakeComposer).event(key('f')))
+        assertEquals(writes,manager.callback.writes)
+        assertEquals("ca",manager.callback.text())
+    }
+    @Test fun shiftAndCapsDoNotFinalizeAnUnfinishedWord() {
+        for (code in listOf(59, 60, 115)) {
+            val (session,manager) = fixture()
+            for (c in "buwo") assertTrue(dispatch(session,manager,key(c)))
+            val control = FakeEvent(FakeKind.PRESS,arrayOf(FakeAction(code,null)))
+            assertFalse(session.beforeHostHandle(control))
+            assertEquals("bưo",manager.callback.text())
+            assertTrue(session.historyRetained)
+            for (c in "sng") assertTrue(dispatch(session,manager,key(c)))
+            assertEquals("bướng",manager.callback.text())
+        }
     }
     @Test fun swipeDownCommitsTheWordBeforeStockInsertsTheSymbol() {
         for (symbol in "-+@#1_₫") {
@@ -232,7 +331,8 @@ class ComposerSessionTest {
         val writes = manager.callback.writes
         assertFalse(session.beforeHostHandle(swipe))
         assertEquals(writes,manager.callback.writes)
-        assertEquals("â",manager.callback.pending)
+        assertEquals("â",manager.callback.committed)
+        assertEquals("",manager.callback.pending)
         assertSame(stock,manager.active)
     }
     @Test fun earlyHandlingLeavesWordKeysPhasesAndOtherComposersAlone() {
@@ -250,7 +350,8 @@ class ComposerSessionTest {
         assertFalse(session.beforeHostHandle(key('-')))
         assertSame(stock,manager.active)
         assertEquals(writes,manager.callback.writes)
-        assertEquals("â",manager.callback.pending)
+        assertEquals("â",manager.callback.committed)
+        assertEquals("",manager.callback.pending)
     }
     @Test fun delayedOwnContextEchoDoesNotDropTheRawKeys() {
         val (session,manager) = fixture()
@@ -259,13 +360,13 @@ class ComposerSessionTest {
         dispatch(session,manager,key('s'))
         assertEquals("á",manager.callback.text())
     }
-    @Test fun contextRepairsEarlierWordsThroughTheSameSelectedProxy() {
+    @Test fun contextDoesNotRewriteEarlierWordsThroughTheSameSelectedProxy() {
         val (session,manager) = fixture()
         for (c in "this ") assertTrue(dispatch(session,manager,key(c)))
         assertEquals("thí ",manager.callback.text())
         manager.active!!.context(FakeReason.SELF)
         for (c in "makes sense ") assertTrue(dispatch(session,manager,key(c)))
-        assertEquals("this makes sense ",manager.callback.text())
+        assertEquals("thí makes sến ",manager.callback.text())
         assertTrue(session.isOurs())
     }
     @Test fun backspaceUndoesAnAutomaticFixAndResumesItsRawKeys() {
@@ -273,7 +374,7 @@ class ComposerSessionTest {
         for (c in "booj source vaay ") dispatch(session,manager,key(c))
         assertEquals("bộ source vây ",manager.callback.text())
         dispatch(session,manager,key('\b'))
-        assertEquals("bộ source vaay",manager.callback.text())
+        assertEquals("bộ source vây",manager.callback.text())
         for (c in "j ") dispatch(session,manager,key(c))
         assertEquals("bộ source vậy ",manager.callback.text())
     }
@@ -292,15 +393,55 @@ class ComposerSessionTest {
         assertFalse(dispatch(session,manager,enter))
         assertNull(manager.active)
     }
-    @Test fun closingAFieldRestoresItsLastWordWithoutAddingASpace() {
+    @Test fun closingAFieldPreservesItsLastWordWithoutAddingASpace() {
         val (session,manager) = fixture()
         for (c in "safe") dispatch(session,manager,key(c))
         session.finish()
-        assertEquals("safe",manager.callback.committed)
+        assertEquals("saè",manager.callback.committed)
         assertEquals("",manager.callback.pending)
+        assertNull(manager.active)
         val writes = manager.callback.writes
         session.finish()
         assertEquals(writes,manager.callback.writes)
+    }
+    @Test fun languageSwitchRetiresTheProxyBeforeStockDeactivation() {
+        val(session,manager)=fixture()
+        for(c in "caf") assertTrue(dispatch(session,manager,key(c)))
+        assertEquals("cà",manager.callback.text())
+        session.finish()
+        assertEquals("cà",manager.callback.committed)
+        assertEquals("",manager.callback.pending)
+        assertNull(manager.active)
+        val writes=manager.callback.writes
+        manager.resetAll(); session.finish()
+        assertEquals(writes,manager.callback.writes)
+        assertEquals("cà",manager.callback.text())
+    }
+    @Test fun englishWordBackspaceIsAcceptedBeforeSelectingTheVietnameseProxy() {
+        val(session,manager)=fixture(); manager.callback.committed="caf"
+        assertEquals(true,session.overrideAccept(key('\b')))
+        assertTrue(dispatch(session,manager,key('\b')))
+        assertEquals("ca",manager.callback.text())
+        assertTrue(dispatch(session,manager,key('f')))
+        assertEquals("cà",manager.callback.text())
+        assertEquals(1,manager.callback.begins)
+        session.finish(); assertNull(manager.active)
+        manager.callback.insert("t")
+        assertEquals("càt",manager.callback.text())
+    }
+    @Test fun anotherComposerOwnsUnsupportedActionsAndFieldDeactivation() {
+        for (action in listOf("unsupported","close")) {
+            val(session,manager)=fixture()
+            for(c in "aa") assertTrue(dispatch(session,manager,key(c)))
+            val stock=java.lang.reflect.Proxy.newProxyInstance(FakeComposer::class.java.classLoader,
+                arrayOf(FakeComposer::class.java)) { _,method,_ ->
+                if(method.returnType==Boolean::class.javaPrimitiveType) false else null } as FakeComposer
+            manager.active=stock
+            val writes=manager.callback.writes
+            if(action=="close") session.finish()
+            else assertFalse(session.beforeHostHandle(FakeEvent(FakeKind.PRESS,arrayOf(FakeAction(66,"\n")))))
+            assertEquals(writes,manager.callback.writes);assertSame(stock,manager.active)
+        }
     }
     @Test fun earlyEnterDropsRetainedHistoryEvenWhenThereIsNoPreedit() {
         val(session,manager)=fixture()
@@ -331,5 +472,61 @@ class ComposerSessionTest {
         }
         session.finish()
         assertEquals(keys,manager.callback.text())
+    }
+    @Test fun aFailedFinalizationConsumesTheBoundaryEventAndRetires() {
+        val (session,manager) = fixture()
+        for (c in "safe") assertTrue(dispatch(session,manager,key(c)))
+        assertEquals("saè",manager.callback.text())
+        val writes = manager.callback.writes
+        // The repair write for the boundary fails before the editor changes.
+        manager.callback.failCompose = true
+        val enter = FakeEvent(FakeKind.PRESS,arrayOf(FakeAction(66,"\n")))
+        assertTrue(session.beforeHostHandle(enter))
+        manager.callback.failCompose = false
+        assertEquals("saè",manager.callback.text())
+        assertEquals(writes,manager.callback.writes)
+        assertNull(manager.active)
+        assertFalse(session.historyRetained)
+        // The failed composer is terminal: no later event reuses it.
+        assertNull(session.overrideAccept(key('a')))
+        assertFalse((session.proxy as FakeComposer).event(key('a')))
+        assertEquals(writes,manager.callback.writes)
+    }
+    @Test fun aFailedHandoffConsumesTheSwipeInsteadOfLettingStockInsertIt() {
+        val (session,manager) = fixture()
+        for (c in "aa safe") assertTrue(dispatch(session,manager,key(c)))
+        val writes = manager.callback.writes
+        manager.callback.failCompose = true
+        val swipe = FakeEvent(FakeKind.SLIDE_DOWN,arrayOf(FakeAction(-10027,"1")))
+        assertTrue(session.beforeHostHandle(swipe))
+        manager.callback.failCompose = false
+        assertEquals(writes,manager.callback.writes)
+        assertEquals("â saè",manager.callback.committed)
+        assertNull(manager.active)
+        assertFalse(session.historyRetained)
+    }
+    @Test fun teardownDiscardsTheWordWithoutConsultingTheEditor() {
+        val (session,manager) = fixture()
+        for (c in "safe") assertTrue(dispatch(session,manager,key(c)))
+        assertEquals("saè",manager.callback.text())
+        val reads = manager.callback.reads; val writes = manager.callback.writes; val begins = manager.callback.begins
+        session.finish()
+        assertEquals("saè",manager.callback.text())
+        assertEquals(reads,manager.callback.reads)
+        assertEquals(writes,manager.callback.writes)
+        assertEquals(begins,manager.callback.begins)
+        assertNull(manager.active)
+    }
+    @Test fun retypingTheSeparatorOfAnUndoneCorrectionDoesNotCorrectItAgain() {
+        val (session,manager) = fixture()
+        for (c in "safe ") assertTrue(dispatch(session,manager,key(c)))
+        assertEquals("safe ",manager.callback.text())
+        // Backspace deletes the space cleanly without flipping "safe" back to "saè".
+        assertTrue(dispatch(session,manager,key('\b')))
+        assertEquals("safe",manager.callback.text())
+        assertTrue(session.beforeHostHandle(key(' ')))
+        assertEquals("safe ",manager.callback.text())
+        for (c in "aays ") assertTrue(dispatch(session,manager,key(c)))
+        assertEquals("safe ấy ",manager.callback.text())
     }
 }

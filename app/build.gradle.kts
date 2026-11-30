@@ -40,8 +40,8 @@ android {
         applicationId = "com.ez.gboardw"
         minSdk = 31
         targetSdk = 36
-        versionCode = 10
-        versionName = "0.2.0"
+        versionCode = 13
+        versionName = "0.4.0"
         buildConfigField("String", "BUILD_ID", "\"$buildId\"")
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
@@ -91,7 +91,7 @@ val buildHostNative by tasks.registering {
     doLast {
         val output = hostNativeOutput.get().asFile.apply { mkdirs() }
         val engine = File(upstreamDir, "Engine")
-        val sources = listOf("Engine.cpp", "Vietnamese.cpp", "SmartSwitchKey.cpp", "Driver.cpp").map { File(engine, it) }
+        val sources = file("src/main/cpp/engine-sources.txt").readLines().map { File(engine, it) }
         val common = listOf("g++", "-std=c++17", "-O2", "-I$engine", "-I${File(engine, "platforms")}")
         val java = File(System.getProperty("java.home"))
         project.exec {

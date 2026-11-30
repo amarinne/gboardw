@@ -11,7 +11,7 @@ int vLanguage=1,vSwitchKeyStatus=0,vCheckSpelling=1,vUseModernOrthography=1,vRes
 static std::string utf8(const std::u16string& s) { return std::wstring_convert<std::codecvt_utf8_utf16<char16_t>,char16_t>().to_bytes(s); }
 static std::string quote(const std::string& s) {
     std::string o="\""; for(unsigned char c:s) { if(c=='"'||c=='\\') {o+='\\';o+=c;} else if(c=='\n') o+="\\n";
-    else if(c=='\r')o+="\\r";else if(c=='\t')o+="\\t";else if(c<32)throw std::runtime_error("control");else o+=c; } return o+'"';
+    else if(c=='\r')o+="\\r";else if(c=='\t')o+="\\t";else if(c<32){char b[8];snprintf(b,sizeof b,"\\u%04x",c);o+=b;}else o+=c; } return o+'"';
 }
 static Uint16 keyFor(char c,bool& shift) {
     const Uint16 letters[]={KEY_A,KEY_B,KEY_C,KEY_D,KEY_E,KEY_F,KEY_G,KEY_H,KEY_I,KEY_J,KEY_K,KEY_L,KEY_M,KEY_N,KEY_O,KEY_P,KEY_Q,KEY_R,KEY_S,KEY_T,KEY_U,KEY_V,KEY_W,KEY_X,KEY_Y,KEY_Z};
