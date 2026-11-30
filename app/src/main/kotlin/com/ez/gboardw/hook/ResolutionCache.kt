@@ -1,9 +1,6 @@
 package com.ez.gboardw.hook
 
 import java.io.File
-import java.io.FileOutputStream
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.util.Properties
 
 internal enum class Status { resolved, no_match, ambiguous, query_error, preflight_rejected }
@@ -15,6 +12,12 @@ internal data class Record(
 
 /** Single host process; one synchronized owner covers read, scan, and atomic replacement. */
 internal class ResolutionCache(private val file: File) {
+    companion object {
+        const val FORMAT = "2"
+        private const val MAX_ATTEMPTS = 2
+        private const val RETRY_DELAY = 300_000L
+    }
+
     @Synchronized
     fun resolve(generation: String, now: Long, discover: () -> Record,
                 preflight: (Map<String, String>) -> Boolean): Record {
@@ -25,9 +28,9 @@ internal class ResolutionCache(private val file: File) {
             write(old)
         }
         if (old?.status == Status.no_match || old?.status == Status.ambiguous) return old
-        if (old != null && (old.attempts >= 2 || now < old.retryAfter)) return old
+        if (old != null && (old.attempts >= MAX_ATTEMPTS || now < old.retryAfter)) return old
         val attempts = (old?.attempts ?: 0) + 1
-        val running = Record(generation, Status.query_error, attempts, now + 300_000, reason = "attempt_in_progress")
+        val running = Record(generation, Status.query_error, attempts, now + RETRY_DELAY, reason = "attempt_in_progress")
         write(running) // A crash consumes one bounded attempt across restarts.
         val found = try { discover() } catch (_: Throwable) { running.copy(reason = "query_failed") }
         var result = found.copy(generation = generation, attempts = attempts)
@@ -36,7 +39,7 @@ internal class ResolutionCache(private val file: File) {
         }
         if (result.status != Status.resolved) result = result.copy(descriptors = emptyMap())
         if (result.status == Status.query_error || result.status == Status.preflight_rejected) {
-            result = result.copy(retryAfter = now + 300_000)
+            result = result.copy(retryAfter = now + RETRY_DELAY)
         }
         write(result)
         return result
@@ -45,10 +48,10 @@ internal class ResolutionCache(private val file: File) {
     @Synchronized fun read(): Record? = runCatching {
         if (!file.isFile || file.length() > 32_768) return null
         val p = Properties().apply { file.inputStream().use { load(it) } }
-        require(p.getProperty("format") == "2")
+        require(p.getProperty("format") == FORMAT)
         val generation = p.getProperty("generation")
         require(generation.matches(Regex("[a-f0-9]{64}")))
-        val attempts = p.getProperty("attempts").toInt().also { require(it in 0..2) }
+        val attempts = p.getProperty("attempts").toInt().also { require(it in 0..MAX_ATTEMPTS) }
         val retry = p.getProperty("retry").toLong().also { require(it >= 0) }
         val status = Status.valueOf(p.getProperty("status"))
         val values = p.stringPropertyNames().filter { it.startsWith("symbol.") }
@@ -62,17 +65,10 @@ internal class ResolutionCache(private val file: File) {
 
     private fun write(record: Record) {
         val p = Properties()
-        p["format"] = "2"; p["generation"] = record.generation; p["status"] = record.status.name
+        p["format"] = FORMAT; p["generation"] = record.generation; p["status"] = record.status.name
         p["attempts"] = record.attempts.toString(); p["retry"] = record.retryAfter.toString()
         p["reason"] = record.reason; p["candidates"] = record.candidates.toString()
         record.descriptors.forEach { (key,value) -> p["symbol.$key"] = value }
         atomicProperties(file, p)
     }
-}
-
-internal fun atomicProperties(file: File, properties: Properties) {
-    file.parentFile!!.mkdirs()
-    val temp = File(file.parentFile, file.name + ".new")
-    FileOutputStream(temp).use { properties.store(it, null); it.fd.sync() }
-    Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
 }

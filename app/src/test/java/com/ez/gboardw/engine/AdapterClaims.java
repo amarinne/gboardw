@@ -9,17 +9,15 @@ public final class AdapterClaims {
         String text=""; int start=-1,end=-1,cursor=0;
         final Object connection=new Object();
         public GuardedHost.Snapshot read() { return new GuardedHost.Snapshot(connection,cursor,cursor,
-            text.substring(Math.max(0,cursor-544),cursor),text.substring(cursor,Math.min(text.length(),cursor+32))); }
+            text.substring(Math.max(0,cursor-GuardedHost.BEFORE_LENGTH),cursor),text.substring(cursor,Math.min(text.length(),cursor+GuardedHost.CONTEXT_LENGTH))); }
         public void replace(int before,String value) {
             text=text.substring(0,cursor-before)+value+text.substring(cursor);cursor+=value.length()-before;start=end=-1;
         }
         public void begin() {}
-        public void compose(String value) { replace(value,false); }
-        public void commit(String value) { replace(value,true); }
-        void replace(String value,boolean commit) {
+        void stockInsert(String value) {
             int from=start<0?cursor:start,to=end<0?cursor:end;
             text=text.substring(0,from)+value+text.substring(to);cursor=from+value.length();
-            start=commit||value.isEmpty()?-1:from;end=start<0?-1:cursor;
+            start=end=-1;
         }
         boolean key(WordComposer composer,char c) {
             if(c=='^') {start=end=-1;composer.externalContextChanged();return false;}
@@ -27,7 +25,7 @@ public final class AdapterClaims {
             boolean handled=composer.type(key);
             if(!handled) {
                 if(key=='\b') { if(cursor>0) {int before=text.offsetByCodePoints(cursor,-1);text=text.substring(0,before)+text.substring(cursor);cursor=before;} }
-                else replace(String.valueOf(key),true);
+                else stockInsert(String.valueOf(key));
             }
             return handled;
         }

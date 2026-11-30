@@ -45,7 +45,10 @@ class RSnapshot(@JvmField val offset: Int) {
     fun left(): CharSequence = ""; fun selection(): CharSequence = ""; fun right(): CharSequence = ""
 }
 interface REditor {
+    fun region(before: Int, after: Int, text: CharSequence)
+    fun finish()
     fun patch(before: Int, after: Int, text: CharSequence, a: Boolean, b: Boolean)
+    fun erase(before: Int, after: Int)
     fun snapshot(before: Int, after: Int, flags: Int): RSnapshot
 }
 open class RBase { @JvmField var editor: REditor? = null; @JvmField var metadata = ImeDef(); open fun resetPath() {} }
@@ -81,6 +84,8 @@ class HostProfileTest {
         f("press",FakeKind::class.java,"PRESS");f("code",FakeAction::class.java,"code");f("payload",FakeAction::class.java,"payload")
         m("physical",e,"physical")
         f("editor",RBase::class.java,"editor")
+        m("composingRegion",REditor::class.java,"region",Integer.TYPE,Integer.TYPE,CharSequence::class.java)
+        m("finishComposing",REditor::class.java,"finish")
         m("replaceText",REditor::class.java,"patch",Int::class.javaPrimitiveType!!,Int::class.javaPrimitiveType!!,
             CharSequence::class.java,Boolean::class.javaPrimitiveType!!,Boolean::class.javaPrimitiveType!!)
         m("surroundingText",REditor::class.java,"snapshot",Int::class.javaPrimitiveType!!,Int::class.javaPrimitiveType!!,Int::class.javaPrimitiveType!!)

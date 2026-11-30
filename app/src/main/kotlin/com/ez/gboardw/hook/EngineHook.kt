@@ -41,7 +41,10 @@ class EngineHook : IXposedHookLoadPackage {
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val context = param.args[0] as Context
-                    initialize(context, p.classLoader)
+                    runCatching { initialize(context, p.classLoader) }.onFailure {
+                        resolution = "initialization_failed:" + it.javaClass.simpleName
+                        log(resolution)
+                    }
                 }
             })
     }
@@ -64,7 +67,7 @@ class EngineHook : IXposedHookLoadPackage {
                     if (enable && (id.isEmpty() || id.length > 200 || id != lastIme || lastLanguage != "vi")) {
                         resultCode = 1; resultData = "Activate the intended Vietnamese Telex layout first"; return
                     }
-                    session?.finish(); session?.abandon(); session = null
+                    runCatching { endSession(true) }.onFailure { failSession(it) }
                     enabled = enable; configuredIme = id
                     val next = Properties().apply { setProperty("enabled", enable.toString()); setProperty("imeId", id) }
                     atomicProperties(File(dir, "config.properties"), next)
@@ -79,6 +82,7 @@ class EngineHook : IXposedHookLoadPackage {
                         .put("preedit_active", session?.preeditActive ?: false)
                         .put("history_retained", session?.historyRetained ?: false)
                         .put("editor_status", session?.editorStatus ?: "idle")
+                        .put("session_failure", session?.failureReason ?: "")
                         .put("executions", session?.executions ?: 0).toString()
                 }
             }
@@ -92,7 +96,7 @@ class EngineHook : IXposedHookLoadPackage {
                     (info.applicationInfo!!.splitSourceDirs?.toList() ?: emptyList())).map(::File)
                 baseSha = fileSha256(artifacts.first())
                 val identity = artifacts.joinToString("\n") { it.path + ":" + fileSha256(it) }
-                generation = sha256(("cache2/semantic3/" + TARGET + "/" + info.longVersionCode + "/" +
+                generation = sha256(("cache${ResolutionCache.FORMAT}/${SemanticDiscovery.REVISION}/" + TARGET + "/" + info.longVersionCode + "/" +
                     info.lastUpdateTime + "/" + identity + "/" + BuildConfig.BUILD_ID).toByteArray())
                 val cache = ResolutionCache(File(dir, "resolution.properties"))
                 val record = cache.resolve(generation, System.currentTimeMillis(), {
@@ -122,7 +126,7 @@ class EngineHook : IXposedHookLoadPackage {
         try {
             hooks += XposedBridge.hookMethod(access.method("activate"), object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    session?.abandon(); session = null
+                    runCatching { endSession(false) }.onFailure { failSession(it) }
                 }
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.hasThrowable()) return
@@ -143,8 +147,7 @@ class EngineHook : IXposedHookLoadPackage {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val current = session ?: return
                     if (current.ime !== param.thisObject) return
-                    runCatching { current.finish() }.onFailure { failSession(it) }
-                    session = null
+                    runCatching { endSession(true) }.onFailure { failSession(it) }
                 }
             })
             hooks += XposedBridge.hookMethod(access.method("handle"), object : XC_MethodHook() {
@@ -183,8 +186,15 @@ class EngineHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun endSession(finish: Boolean) {
+        val current = session ?: return
+        session = null
+        try { if (finish) current.finish() }
+        finally { current.abandon() }
+    }
+
     private fun failSession(error: Throwable) {
-        runCatching { session?.abandon() }; session = null
+        runCatching { endSession(false) }
         log("session unavailable " + error.javaClass.simpleName)
     }
     private fun log(value: String) = XposedBridge.log("GboardW: $value")

@@ -8,8 +8,9 @@ import java.util.Locale
 import org.luckypray.dexkit.DexKitCacheBridge
 import org.luckypray.dexkit.query.matchers.MethodMatcher
 
-/** Stable anchors establish roles; connected fields and call edges disambiguate renamed members. */
 internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.RecyclableBridge, private val loader: ClassLoader) {
+    companion object { const val REVISION = "semantic5" }
+
     private val start = System.nanoTime()
     private var queries = 0
     private val symbols = linkedMapOf<String, String>()
@@ -17,7 +18,7 @@ internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.Recyclabl
     private val void = Void.TYPE
     private fun query(key: String, matcher: MethodMatcher): List<Method> {
         check(++queries <= 48 && System.nanoTime() - start < 20_000_000_000L) { "budget_exhausted" }
-        val matches = bridge.getMethodsOrEmpty("semantic3-$key") { query -> query.matcher(matcher) }
+        val matches = bridge.getMethodsOrEmpty("$REVISION-$key") { query -> query.matcher(matcher) }
         check(matches.size <= 32) { "candidate_budget" }
         return matches.map { it.getMethodInstance(loader) }
     }
@@ -29,7 +30,7 @@ internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.Recyclabl
     private fun put(role: String, method: Method): Method { symbols[role] = descriptor(method); return method }
     private fun put(role: String, field: Field): Field { symbols[role] = descriptor(field); return field }
     private fun same(owner: Class<*>, method: Method) = owner.getDeclaredMethod(method.name, *method.parameterTypes)
-    private fun calls(caller: Method, callee: Method) = query("edge-${symbols.size}-${queries}",
+    private fun calls(caller: Method, callee: Method) = query("edge-${descriptor(caller)}-${descriptor(callee)}",
         MethodMatcher.create(caller).addInvoke(descriptor(callee))).size == 1
     private fun reads(method: Method): List<Field> {
         var result = emptyList<Field>()
@@ -95,12 +96,16 @@ internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.Recyclabl
         val editor = put("editor", unique("editor", reads(composeImpl).filter {
             it.declaringClass.isAssignableFrom(latin) && it.type.isInterface
         }))
+        // The begin callback ends the host span before resetting the Latin composer manager.
+        put("finishComposing", unique("finishComposing", editor.type.methods.filter {
+            it.returnType == void && it.parameterCount == 0 && query("finish-reference-${it.name}",
+                MethodMatcher.create(beginImpl).addInvoke(descriptor(editor.type) + "->" + it.name + "()V")).size == 1
+        }))
         val replaceParams = arrayOf(Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!,
             CharSequence::class.java, bool, bool)
         val replace = unique("replaceText", editor.type.methods.filter {
             it.returnType == void && it.parameterTypes.contentEquals(replaceParams)
         })
-        // Follow the host interface implementation to the anchored native wrapper operation.
         val wrapperReplace = one("wrapper_replace", MethodMatcher.create().usingEqStrings("InputConnectionWrapper.replaceText")
             .returnType(bool).paramTypes(*replaceParams))
         val wrapperContract = unique("wrapper_contract", wrapperReplace.declaringClass.interfaces.flatMap { it.methods.toList() }
@@ -113,6 +118,18 @@ internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.Recyclabl
             })
         put("replaceText", replace)
         val int = Int::class.javaPrimitiveType!!
+        val wrapperRegion = one("wrapper_region", MethodMatcher.create()
+            .usingEqStrings("InputConnectionWrapper.setComposingRegion").returnType(bool).paramTypes(int, int))
+        val regionContract = unique("region_contract", wrapperRegion.declaringClass.interfaces.flatMap { it.methods.toList() }
+            .filter { it.name == wrapperRegion.name && it.returnType == bool && it.parameterTypes.contentEquals(arrayOf(int,int)) })
+        val regionParams = arrayOf(int, int, CharSequence::class.java)
+        val regionImpl = unique("region_implementation", query("region_implementation", MethodMatcher.create()
+            .returnType(void).paramTypes(*regionParams).addInvoke(descriptor(regionContract))).filter {
+                editor.type.isAssignableFrom(it.declaringClass)
+            })
+        put("composingRegion", unique("composingRegion", editor.type.methods.filter {
+            it.name == regionImpl.name && it.returnType == void && it.parameterTypes.contentEquals(regionParams)
+        }))
         val wrapperSurrounding = one("wrapper_surrounding", MethodMatcher.create()
             .usingEqStrings("InputConnectionWrapper.getSurroundingText").paramTypes(int, int, int))
         val snapshot = wrapperSurrounding.returnType

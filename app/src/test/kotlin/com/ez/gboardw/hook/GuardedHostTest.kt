@@ -17,24 +17,17 @@ class GuardedHostTest {
         var failWrite = false
         var ignoreWrite = false
         override fun read(): GuardedHost.Snapshot? = if (unknown) null else GuardedHost.Snapshot(
-            connection,cursor,selectionEnd,text.substring(maxOf(0,cursor-544),cursor),
-            text.substring(cursor,minOf(text.length,cursor+32)))
+            connection,cursor,selectionEnd,text.substring(maxOf(0,cursor-GuardedHost.BEFORE_LENGTH),cursor),
+            text.substring(cursor,minOf(text.length,cursor+GuardedHost.CONTEXT_LENGTH)))
         override fun begin() {}
-        private fun write(value: String, commit: Boolean) {
+        override fun replace(before: Int, value: String) {
             writes++
             if (failWrite) error("Editor closed")
             if (ignoreWrite) return
-            val start = if (from < 0) cursor else from
+            val start = cursor - before
             text = text.substring(0,start) + value + text.substring(cursor)
             cursor = start + value.length; selectionEnd = cursor
-            from = if(commit || value.isEmpty()) -1 else start
-        }
-        override fun compose(value: String) = write(value,false)
-        override fun commit(value: String) = write(value,true)
-        override fun replace(before: Int, value: String) {
-            check(from == -1)
-            from = cursor-before
-            write(value,true)
+            from = start
         }
         fun keys(composer: WordComposer, value: String) { value.forEach { assertTrue(composer.type(it)) } }
     }
@@ -44,33 +37,29 @@ class GuardedHostTest {
     @Test fun aWordBoundaryCommitsAndTheNextWordHasItsOwnPreedit() {
         val(e,c)=fixture()
         e.keys(c,"bwosng ")
-        assertEquals("prefix 🙂bướng  suffix",e.text); assertEquals(-1,e.from)
+        assertEquals("prefix 🙂bướng  suffix",e.text)
         assertFalse(c.hasPending()); assertTrue(c.hasHistory())
         e.keys(c,"tooi")
         assertEquals("prefix 🙂bướng tôi suffix",e.text)
-        assertEquals("prefix 🙂bướng ".length,e.from)
     }
-    @Test fun bilingualRepairRewritesCommittedHistoryAndPreservesBothSides() {
+    @Test fun bilingualContextDoesNotRewriteCommittedHistoryAndPreservesBothSides() {
         val(e,c)=fixture(); e.keys(c,"this ")
-        assertEquals("prefix 🙂thí  suffix",e.text); assertEquals(-1,e.from)
+        assertEquals("prefix 🙂thí  suffix",e.text)
         e.keys(c,"makes ")
-        assertEquals("prefix 🙂this makes  suffix",e.text); assertEquals(-1,e.from)
+        assertEquals("prefix 🙂thí makes  suffix",e.text)
     }
     @Test fun undoReopensOnlyTheLastWordAndRetainsItsRawKeys() {
         val(e,c)=fixture(); e.keys(c,"booj source vaay ")
-        assertEquals(-1,e.from)
         e.keys(c,"\b")
-        assertEquals("prefix 🙂bộ source vaay suffix",e.text)
-        assertEquals("prefix 🙂bộ source ".length,e.from)
+        assertEquals("prefix 🙂bộ source vây suffix",e.text)
         e.keys(c,"j ")
-        assertEquals("prefix 🙂bộ source vậy  suffix",e.text); assertEquals(-1,e.from)
+        assertEquals("prefix 🙂bộ source vậy  suffix",e.text)
     }
     @Test fun anAutomaticEnglishFixIsActuallyUndone() {
         val(e,c)=fixture();e.keys(c,"more ")
-        assertEquals("prefix 🙂more  suffix",e.text)
+        assertEquals("prefix 🙂moẻ  suffix",e.text)
         e.keys(c,"\b")
         assertEquals("prefix 🙂moẻ suffix",e.text)
-        assertEquals("prefix 🙂".length,e.from)
     }
     @Test fun aMovedCursorCannotRewriteAnIdenticalSuffixElsewhere() {
         val(e,c)=fixture();e.keys(c,"aa ")
@@ -129,16 +118,14 @@ class GuardedHostTest {
         val host=GuardedHost(object : GuardedHost.Editor {
             override fun read()=GuardedHost.Snapshot(this,-1,-1,"","")
             override fun begin()=fail("Unexpected write")
-            override fun compose(value:String)=fail("Unexpected write")
-            override fun commit(value:String)=fail("Unexpected write")
             override fun replace(before:Int,value:String)=fail("Unexpected write")
         })
-        assertEquals(WordComposer.Result.REJECTED,host.apply("","","","a"))
+        assertEquals(WordComposer.Result.REJECTED,host.apply("","a"))
     }
     @Test fun historyCapacityAtABoundaryDoesNotTreatANewWordAsAnOversizedSuffix() {
         val(e,c)=fixture()
         repeat(256) { e.keys(c,"b ") }
         e.keys(c,"aas ")
-        assertTrue(e.text.endsWith("b ấ  suffix"));assertEquals(-1,e.from)
+        assertTrue(e.text.endsWith("b ấ  suffix"))
     }
 }

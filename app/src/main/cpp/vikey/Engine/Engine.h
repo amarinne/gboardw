@@ -211,6 +211,7 @@ void vKeyHandleEvent(const vKeyEvent& event,
  * Start a new word
  */
 void startNewSession();
+bool vImportVisibleWord(const Uint16* utf16, int len);
 
 /**
  * reset spelling value

@@ -152,7 +152,6 @@ map<Uint16, vector<vector<Uint32>>> _vowelCombine = {
             {1, KEY_U, KEY_E|TONE_MASK},
             {0, KEY_U, KEY_I},
             {0, KEY_U|TONEW_MASK, KEY_I},
-            {1, KEY_U, KEY_O},
             {1, KEY_U, KEY_O|TONE_MASK},
             {0, KEY_U, KEY_O|TONEW_MASK},
             {1, KEY_U|TONEW_MASK, KEY_O|TONEW_MASK},

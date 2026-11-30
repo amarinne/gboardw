@@ -4,14 +4,13 @@ import dalvik.system.PathClassLoader
 import java.io.File
 import org.json.JSONObject
 
-/** Headless APK replay uses the production resolver and preflight, without typing or installing hooks. */
 object ResolverCli {
     @JvmStatic fun main(args: Array<String>) {
         require(args.size == 3) { "ResolverCli <apk> <disposable-cache-directory> <dexkit-library>" }
         val apk = File(args[0]); val directory = File(args[1]).apply { mkdirs() }
         val loader = PathClassLoader(apk.path, ResolverCli::class.java.classLoader)
         System.setProperty("gboardw.dexkit", args[2])
-        val generation = sha256((fileSha256(apk) + BuildConfig.BUILD_ID + "semantic3").toByteArray())
+        val generation = sha256((fileSha256(apk) + BuildConfig.BUILD_ID + "cache${ResolutionCache.FORMAT}/${SemanticDiscovery.REVISION}").toByteArray())
         val record = ResolutionCache(File(directory,"resolution.properties")).resolve(generation,System.currentTimeMillis(), {
             BridgeRunner.discover(apk.path,generation,directory,loader)
         }, { runCatching { HostProfile.preflight(it,loader) }.isSuccess })

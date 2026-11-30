@@ -17,6 +17,9 @@ internal class ComposerSession(val ime: Any, val manager: Any, private val acces
     private val composerType = access.field("active").type
     private var depth = 0
     private var unavailable = false
+    /** Terminal: once finished/abandoned, stale host calls must never create a composer. */
+    private var closed = false
+    var failureReason = ""; private set
     var executions = 0; private set
     val proxy: Any = Proxy.newProxyInstance(composerType.classLoader, arrayOf(composerType)) { receiver, method, args ->
         try { when {
@@ -29,7 +32,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, private val acces
             method == access.method("composerDispatch") -> dispatch(args!![0])
             method == access.method("composerPending") -> composer?.hasPending() == true
             method == access.method("composerOverride") -> false
-            method == access.method("composerReset") -> { if (depth == 0) guarded { composer?.finishWord() }; null }
+            method == access.method("composerReset") -> { if (depth == 0) guarded { composer?.preserveWord() }; null }
             method == access.method("composerContext") -> {
                 if (depth == 0 && access.method("ownChange").invoke(null, args!![0]) != true) {
                     composer?.externalContextChanged()
@@ -41,8 +44,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, private val acces
             }
             else -> error("Unqualified composer method")
         } } catch (error: Throwable) {
-            unavailable = true
-            runCatching { abandon() }
+            fail(error)
             if (method.returnType == Boolean::class.javaPrimitiveType) false else null
         }
     }
@@ -50,34 +52,47 @@ internal class ComposerSession(val ime: Any, val manager: Any, private val acces
     fun isPress(event: Any): Boolean = access.field("eventKind").get(event) === access.field("press").get(null)
     fun isOurs(): Boolean = access.field("active").get(manager) === proxy
     fun maySelect(): Boolean = access.field("active").get(manager) == null
-    fun beforeHostHandle(event: Any): Boolean {
-        if (depth != 0 || composer?.hasHistory() != true) return false
-        if (!isPress(event)) {
-            // Swipe-down alternates go through Gboard's decoder, which can replace preedit.
-            if ((access.field("eventKind").get(event) as Enum<*>).name == "SLIDE_DOWN" &&
-                access.method("physical").invoke(event) != true && (isOurs() || maySelect())) {
-                guarded {
-                    composer!!.finishWord()
-                    if (isOurs()) access.method("retire").invoke(manager, proxy)
-                }
-            }
-            return false
-        }
+    /**
+     * What one host key event means for this module. Classified once here and
+     * reused by the early handle, accept and dispatch routes so they cannot
+     * disagree about an event.
+     */
+    private enum class Decision { INSERTING, SEPARATOR, NON_INSERTING, HOST_INSERTION, BOUNDARY }
+    private fun isInsert(decision: Decision): Boolean =
+        decision == Decision.INSERTING || decision == Decision.SEPARATOR
+    private fun isStockInsertion(event: Any): Boolean =
+        (access.field("eventKind").get(event) as Enum<*>).name == "SLIDE_DOWN" &&
+            access.method("physical").invoke(event) != true
+    private fun decide(event: Any): Decision {
+        if (!isPress(event)) return if (isStockInsertion(event)) Decision.HOST_INSERTION else Decision.NON_INSERTING
         val key = decode(event)
-        if (key != null) {
+        if (key != null) return if (key == '\b' || WordComposer.isWordKey(key)) Decision.INSERTING else Decision.SEPARATOR
+        return if (isNonInsertingControl(event)) Decision.NON_INSERTING else Decision.BOUNDARY
+    }
+    fun beforeHostHandle(event: Any): Boolean {
+        if (closed || depth != 0 || composer?.hasHistory() != true || !(isOurs() || maySelect())) return false
+        return when (decide(event)) {
+            // Swipe-down alternates go through Gboard's decoder, which can replace preedit.
+            Decision.HOST_INSERTION -> guarded {
+                val failed = composer!!.handoffInsertion() == WordComposer.Result.FAILED
+                if (isOurs()) access.method("retire").invoke(manager, proxy)
+                failed
+            }
+            // LatinIme handles unsupported actions before it reaches its composer manager.
+            Decision.BOUNDARY -> guarded {
+                val failed = composer!!.finishWord() == WordComposer.Result.FAILED
+                if (isOurs()) access.method("retire").invoke(manager, proxy)
+                failed
+            }
             // Commit separators before LatinIme can replace the active composing region.
-            return key != '\b' && !key.isLetterOrDigit() && key != '_' &&
-                (isOurs() || maySelect()) && dispatch(event)
+            Decision.SEPARATOR -> dispatch(event)
+            // Word keys and Backspace belong to the composer dispatch; phases and
+            // modifier controls insert nothing and must not finalize the word.
+            else -> false
         }
-        // LatinIme handles unsupported actions before it reaches its composer manager.
-        guarded {
-            composer!!.finishWord()
-            if (isOurs()) access.method("retire").invoke(manager, proxy)
-        }
-        return false
     }
     fun overrideAccept(event: Any): Boolean? = when {
-        (isOurs() || maySelect()) && interested(event) -> true
+        isInsert(decide(event)) && (isOurs() || maySelect()) && interested(event) -> true
         isOurs() && !isPress(event) -> false
         else -> null
     }
@@ -86,37 +101,59 @@ internal class ComposerSession(val ime: Any, val manager: Any, private val acces
         if (maySelect() && interested(event)) {
             // Match the stock manager: the begin callback resets the manager, so
             // process the first event before selecting this composer.
-            val handled = dispatch(event)
-            if (handled && composer?.hasHistory() == true && maySelect()) select()
-            return handled
+            return dispatch(event)
         }
         return null
     }
     fun interested(event: Any): Boolean {
-        if (unavailable || depth != 0 || !isPress(event)) return false
+        if (closed || unavailable || depth != 0 || !isPress(event)) return false
         val key = decode(event)
+        if (key != null && (isOurs() || maySelect())) ensureComposer()
         return composer?.hasHistory() == true || key != null &&
             (composer?.wantsKey(key) ?: (key in 'a'..'z' || key in 'A'..'Z'))
     }
 
-    fun select() { guarded { access.method("select").invoke(manager, proxy) } }
+    private fun select() { guarded { access.method("select").invoke(manager, proxy) } }
 
     private fun dispatch(event: Any): Boolean = guarded {
-        if (!isPress(event)) return@guarded false
-        val key = decode(event)
-        if (key == null) { composer?.finishWord(); return@guarded false }
-        if (composer == null) {
-            host = hostFactory(CallbackHost(callback, access.method("begin"), access.method("compose"), access.method("commit")))
-            composer = WordComposer(host)
+        if (closed || !isPress(event)) return@guarded false
+        when (decide(event)) {
+            Decision.INSERTING, Decision.SEPARATOR -> {
+                val key = decode(event) ?: return@guarded false
+                ensureComposer()
+                val handled = composer!!.type(key)
+                if (handled) {
+                    executions++
+                    try {
+                        if (composer!!.hasHistory() && maySelect()) select()
+                        else if (!composer!!.hasHistory() && isOurs()) access.method("retire").invoke(manager, proxy)
+                    } catch (error: Throwable) {
+                        runCatching { composer?.close() }
+                        fail(error)
+                    }
+                } else if (composer?.hasHistory() != true && isOurs()) {
+                    runCatching { access.method("retire").invoke(manager, proxy) }
+                }
+                handled
+            }
+            // A press action we do not type ends the word. FAILED may have left a
+            // partial write, so the action is consumed instead of reaching stock.
+            Decision.BOUNDARY -> composer?.finishWord() == WordComposer.Result.FAILED
+            else -> false
         }
-        val handled = composer!!.type(key)
-        if (handled) {
-            executions++
-            runCatching { access.method("clearSuggestions").invoke(callback) }
-            if (composer!!.hasHistory() && maySelect()) select()
-            else if (!composer!!.hasHistory() && isOurs()) access.method("retire").invoke(manager, proxy)
-        }
-        handled
+    }
+
+    private fun ensureComposer() {
+        if (closed || composer != null) return
+        host = hostFactory(CallbackHost(callback, access.method("begin"), access.method("compose"), access.method("commit")))
+        composer = WordComposer(host)
+    }
+
+    private fun isNonInsertingControl(event: Any): Boolean {
+        val actions = access.field("actions").get(event) as? Array<*> ?: return false
+        if (actions.size != 1) return false
+        val action = actions.single() ?: return false
+        return InputPolicy.isNonInsertingControl(access.field("code").getInt(action))
     }
 
     private fun decode(event: Any): Char? {
@@ -128,10 +165,21 @@ internal class ComposerSession(val ime: Any, val manager: Any, private val acces
             })
     }
 
-    fun finish() { guarded { composer?.close() } }
+    fun finish() { closed = true; guarded {
+        if (isOurs() || maySelect()) composer?.close() else composer?.abandon()
+        // Stock deactivation must not process the same composing state through our proxy again.
+        if (isOurs()) access.method("retire").invoke(manager, proxy)
+    } }
     fun abandon() {
-        composer?.abandon()
-        if (isOurs()) access.field("active").set(manager, null)
+        closed = true
+        try { composer?.abandon() }
+        finally { if (isOurs()) access.field("active").set(manager, null) }
+    }
+
+    private fun fail(error: Throwable) {
+        unavailable = true
+        failureReason = error.javaClass.simpleName
+        runCatching { abandon() }
     }
 
     private inline fun <T> guarded(block: () -> T): T {

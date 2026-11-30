@@ -12,7 +12,10 @@ class InputPolicyTest {
     }
     @Test fun physicalModifiersGesturesAndAlternatePayloadsPassThrough() {
         val letter = listOf(29 to "a")
-        assertNull(InputPolicy.key(true,0,letter))
+        // Plain physical keys compose normally; shortcuts (Ctrl/Alt/Meta), gestures, and non-ASCII pass through.
+        assertEquals('a',InputPolicy.key(true,0,letter))
+        assertEquals('A',InputPolicy.key(true,1,listOf(29 to null)))
+        assertNull(InputPolicy.key(true,4096,letter))
         assertNull(InputPolicy.key(false,4096,letter))
         assertNull(InputPolicy.key(false,0,listOf(-300 to "a")))
         assertNull(InputPolicy.key(false,0,listOf(29 to "ab")))

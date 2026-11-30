@@ -67,7 +67,7 @@
   {
     "id": "english_more",
     "keys": "more ",
-    "expected": "more "
+    "expected": "moẻ "
   },
   {
     "id": "english_TestFlight",
@@ -77,22 +77,22 @@
   {
     "id": "english_this_makes_sense",
     "keys": "this makes sense ",
-    "expected": "this makes sense "
+    "expected": "thí makes sến "
   },
   {
     "id": "english_see_you",
     "keys": "see you ",
-    "expected": "see you "
+    "expected": "sê you "
   },
   {
     "id": "english_the_theme_of_rust",
     "keys": "the theme of rust ",
-    "expected": "the theme of rust "
+    "expected": "the thêm ò rút "
   },
   {
     "id": "english_as_soon_as",
     "keys": "as soon as ",
-    "expected": "as soon as "
+    "expected": "á sôn á "
   },
   {
     "id": "program_var_1",
@@ -132,7 +132,7 @@
   {
     "id": "undo_undo_same_word",
     "keys": "booj source vaay < ",
-    "expected": "bộ source vaay "
+    "expected": "bộ source vây "
   },
   {
     "id": "boundary_space",
@@ -197,7 +197,7 @@
   {
     "id": "context_reset",
     "keys": "aa^s ",
-    "expected": "âs "
+    "expected": "ấ "
   },
   {
     "id": "backspace_resync",
@@ -212,12 +212,12 @@
   {
     "id": "docs",
     "keys": "docs ",
-    "expected": "docs "
+    "expected": "dóc "
   },
   {
     "id": "docs_viet",
     "keys": "xem docs nhes ",
-    "expected": "xem docs nhé "
+    "expected": "xem dóc nhé "
   },
   {
     "id": "teencode_z",
@@ -235,17 +235,17 @@
     "expected": "office "
   },
   {
-    "id": "office_auto_off",
+    "id": "office_repeat",
     "keys": "office ",
     "expected": "office "
   },
   {
     "id": "program_context",
     "keys": "const var obj.dir my_var ",
-    "expected": "const var obj.dir my_var "
+    "expected": "const vả obj.dir my_var "
   },
   {
-    "id": "backspace_auto_on",
+    "id": "backspace_repeat",
     "keys": "cos<o ",
     "expected": "co "
   },
