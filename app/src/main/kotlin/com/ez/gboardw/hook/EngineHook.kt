@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import com.ez.gboardw.engine.GuardedHost
@@ -61,6 +62,8 @@ class EngineHook : IXposedHookLoadPackage {
     private var predictor: VietnamesePredictor? = null
     private var mainHandler: Handler? = null
     private var stripBar: SuggestionStripBar? = null
+    @Volatile private var languageSwitcher: LanguageSwitcher? = null
+    private var languagePopup: LanguagePopupMenu? = null
     private var lastCommittedWord = ""
     @Volatile private var stripRefreshPending = false
     private val stripRefreshRunnable = Runnable {
@@ -134,12 +137,21 @@ class EngineHook : IXposedHookLoadPackage {
                 }
             )
             XposedBridge.hookMethod(
+                InputMethodService::class.java.getDeclaredMethod("onWindowHidden"),
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        runCatching { languagePopup?.dismiss() }
+                    }
+                }
+            )
+            XposedBridge.hookMethod(
                 InputMethodService::class.java.getDeclaredMethod(
                     "onFinishInputView", Boolean::class.javaPrimitiveType
                 ),
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         runCatching {
+                            languagePopup?.dismiss()
                             lastCommittedWord = ""
                             predictor?.flushAsync()
                             scheduleStripRefresh()
@@ -162,9 +174,17 @@ class EngineHook : IXposedHookLoadPackage {
         stripBar?.let { return it }
         return SuggestionStripBar(
             onSuggestionTap = { item -> handleSuggestionTap(item) },
-            onClipboardPaste = { handleClipboardPaste() },
+            onClipboardPaste = { persistentSlot -> handleClipboardPaste(persistentSlot) },
             onClipboardDismiss = { handleClipboardDismiss() },
         ).also { stripBar = it }
+    }
+
+    private fun ensureLanguagePopup(): LanguagePopupMenu {
+        languagePopup?.let { return it }
+        return LanguagePopupMenu(
+            switcherProvider = { languageSwitcher },
+            onSwitched = { scheduleStripRefresh() },
+        ).also { languagePopup = it }
     }
 
     private fun setupClipboardListener(context: Context) {
@@ -203,8 +223,8 @@ class EngineHook : IXposedHookLoadPackage {
         if (rem > 0L) handler.postDelayed(clipExpiryRunnable, rem + 50L)
     }
 
-    private fun handleClipboardPaste() {
-        val text = clipboardTracker.consume() ?: return
+    private fun handleClipboardPaste(persistentSlot: Boolean) {
+        val text = clipboardTracker.consume(keepPersistent = persistentSlot) ?: return
         mainHandler?.removeCallbacks(clipExpiryRunnable)
         runCatching { session?.beforeExternalPaste() }
         val ic = imsRef?.get()?.currentInputConnection
@@ -248,8 +268,12 @@ class EngineHook : IXposedHookLoadPackage {
         if (bar.needsAttach()) {
             runCatching { tryAttachStrip(imsRef?.get(), lastInputViewRef?.get()) }
         }
+        if (clipboardTracker.persistent() == null) {
+            runCatching { pollSystemClipboard() }
+        }
         val now = System.currentTimeMillis()
-        val clip = clipboardTracker.current(now)
+        val idleClip = clipboardTracker.current(now)
+        val persistentClip = clipboardTracker.persistent()
         val active = session
         val suggestions = if (active != null && enabled && lastLanguage == "vi" && !active.isLiteralMode && !active.isMidWord) {
             val word = active.currentWord
@@ -260,7 +284,7 @@ class EngineHook : IXposedHookLoadPackage {
         } else {
             emptyList()
         }
-        runCatching { bar.update(clip, suggestions) }
+        runCatching { bar.update(idleClip, persistentClip, suggestions) }
     }
 
     private fun prewarmNativeIndex() {
@@ -341,6 +365,7 @@ class EngineHook : IXposedHookLoadPackage {
                         .put("max_dispatch_us", maxDispatchUs)
                         .put("suggestions_accepted", suggestionsAccepted)
                         .put("clips_pasted", clipsPasted)
+                        .put("langs", languageSwitcher?.listOptions()?.size ?: 0)
                         .put("strip_state", stripBar?.debugState() ?: "uninitialized").toString()
                 }
             }
@@ -477,6 +502,26 @@ class EngineHook : IXposedHookLoadPackage {
                     }.onFailure { failSession(it) }
                 }
             })
+            runCatching {
+                val switcher = LanguageSwitcher.from(access)
+                if (switcher != null) {
+                    languageSwitcher = switcher
+                    val loader = access.method("handle").declaringClass.classLoader
+                    val softKeyboardView = Class.forName(
+                        "com.google.android.libraries.inputmethod.widgets.SoftKeyboardView", false, loader
+                    )
+                    val dispatchTouch = softKeyboardView.getDeclaredMethod("dispatchTouchEvent", MotionEvent::class.java)
+                    hooks += XposedBridge.hookMethod(dispatchTouch, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val view = param.thisObject as? View ?: return
+                            val ev = param.args[0] as? MotionEvent ?: return
+                            if (runCatching { ensureLanguagePopup().onTouch(view, ev) }.getOrDefault(false)) {
+                                param.result = true
+                            }
+                        }
+                    })
+                }
+            }
             resolution = if (synchronous) "installed" else "installed_reactivate_field"
             log("hooks installed ($resolution); configured=$enabled")
         } catch (error: Throwable) {

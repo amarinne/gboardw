@@ -21,23 +21,26 @@ import java.lang.ref.WeakReference
 
 /**
  * Native-themed overlay docked cleanly inside Gboard's header slot (between Gboard's
- * left toolbar button and right voice/power key). Uses pooled views so updates never
- * churn the View hierarchy or allocate drawables per keystroke, and hides (View.GONE)
- * when neither a fresh Fcitx5-style clipboard chip nor Laban-style VN suggestions exist.
+ * left toolbar button and right voice/power key).
+ * - When VN suggestions are active: shows up to 3 VN suggestions on the left plus a
+ *   persistent clipped 4th clipboard quick-paste chip pinned on the right (long-press to dismiss).
+ * - When idle (no VN suggestions): shows a centered fresh Fcitx5 clipboard pill with explicit
+ *   close button, or hides (View.GONE) so Gboard's toolbar stays unobstructed.
  */
 internal class SuggestionStripBar(
     private val onSuggestionTap: (SuggestionItem) -> Unit,
-    private val onClipboardPaste: () -> Unit,
+    private val onClipboardPaste: (persistentSlot: Boolean) -> Unit,
     private val onClipboardDismiss: () -> Unit,
 ) {
     private var hostViewRef: WeakReference<FrameLayout>? = null
     private var headerHolderRef: WeakReference<ViewGroup>? = null
     private var stripRoot: LinearLayout? = null
+    private var scrollView: HorizontalScrollView? = null
+    private var candidateRow: LinearLayout? = null
+    private var clipDivider: View? = null
     private var clipSlot: LinearLayout? = null
     private var clipText: TextView? = null
     private var clipClose: TextView? = null
-    private var scrollView: HorizontalScrollView? = null
-    private var candidateRow: LinearLayout? = null
     private val chipPool = ArrayList<TextView>(MAX_CHIPS)
     private val dividerPool = ArrayList<View>(MAX_CHIPS - 1)
     private val boundItems = arrayOfNulls<SuggestionItem>(MAX_CHIPS)
@@ -50,7 +53,8 @@ internal class SuggestionStripBar(
     private var exprHeaderId = 0
     private var clipBackId = 0
 
-    private var currentClip: ClipboardChip? = null
+    private var currentIdleClip: ClipboardChip? = null
+    private var currentPersistentClip: ClipboardChip? = null
     private var currentSuggestions: List<SuggestionItem> = emptyList()
     private var cachedPalette: Palette? = null
     private var lastSurfaceColor: Int? = null
@@ -118,18 +122,20 @@ internal class SuggestionStripBar(
         hostViewRef = null
         headerHolderRef = null
         stripRoot = null
+        scrollView = null
+        candidateRow = null
+        clipDivider = null
         clipSlot = null
         clipText = null
         clipClose = null
-        scrollView = null
-        candidateRow = null
         chipPool.clear()
         dividerPool.clear()
         boundItems.fill(null)
     }
 
-    fun update(clip: ClipboardChip?, suggestions: List<SuggestionItem>) {
-        currentClip = clip
+    fun update(idleClip: ClipboardChip?, persistentClip: ClipboardChip?, suggestions: List<SuggestionItem>) {
+        currentIdleClip = idleClip
+        currentPersistentClip = persistentClip
         currentSuggestions = suggestions
         render()
     }
@@ -150,9 +156,10 @@ internal class SuggestionStripBar(
             lastAttachReason
         } else {
             val lp = bar.layoutParams as? FrameLayout.LayoutParams
+            val shownClip = if (currentSuggestions.isNotEmpty()) currentPersistentClip != null else currentIdleClip != null
             "ok host=${host.javaClass.simpleName} hdr=${header.width}x${header.height}@${lp?.topMargin ?: -1} " +
                 "insets=${lastStartInset}/${lastEndInset} vis=${bar.visibility} " +
-                "items=${currentSuggestions.size} clip=${currentClip != null}"
+                "items=${currentSuggestions.size} clip=$shownClip"
         }
     }
 
@@ -207,50 +214,10 @@ internal class SuggestionStripBar(
             visibility = View.GONE
             isClickable = true
             isFocusable = false
-            setPadding(dp(ctx, 4), 0, dp(ctx, 4), 0)
+            setPadding(dp(ctx, 2), 0, dp(ctx, 2), 0)
         }
 
-        // Fcitx5-style compact one-tap clipboard paste chip with explicit dismiss button.
-        val clipContainer = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 4), dp(ctx, 4))
-            isClickable = true
-            isFocusable = false
-            setOnClickListener { onClipboardPaste() }
-            setOnLongClickListener { onClipboardDismiss(); true }
-        }
-        val clipLabel = TextView(ctx).apply {
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(ctx, 128)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val closeBtn = TextView(ctx).apply {
-            text = "\u00D7"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            gravity = Gravity.CENTER
-            setPadding(dp(ctx, 7), dp(ctx, 2), dp(ctx, 6), dp(ctx, 2))
-            isClickable = true
-            isFocusable = false
-            setOnClickListener { onClipboardDismiss() }
-        }
-        clipContainer.addView(clipLabel, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        clipContainer.addView(closeBtn, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-
-        val clipParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply {
-            marginEnd = dp(ctx, 6)
-        }
-        root.addView(clipContainer, clipParams)
-
-        // Laban-style horizontally scrollable Vietnamese candidate strip with pooled views.
+        // Laban-style Vietnamese candidate strip on the left (3 chips when 4th clipboard chip is pinned).
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -270,9 +237,9 @@ internal class SuggestionStripBar(
                 ellipsize = TextUtils.TruncateAt.END
                 gravity = Gravity.CENTER
                 visibility = View.GONE
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-                minWidth = dp(ctx, 56)
-                setPadding(dp(ctx, 14), dp(ctx, 4), dp(ctx, 14), dp(ctx, 4))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                minWidth = dp(ctx, 32)
+                setPadding(dp(ctx, 5), dp(ctx, 4), dp(ctx, 5), dp(ctx, 4))
                 isClickable = true
                 isFocusable = false
                 setOnClickListener {
@@ -282,7 +249,7 @@ internal class SuggestionStripBar(
             val lp = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT
             ).apply {
-                setMargins(dp(ctx, 2), dp(ctx, 4), dp(ctx, 2), dp(ctx, 4))
+                setMargins(dp(ctx, 1), dp(ctx, 4), dp(ctx, 1), dp(ctx, 4))
             }
             row.addView(chip, lp)
             chipPool.add(chip)
@@ -297,20 +264,71 @@ internal class SuggestionStripBar(
         }
         root.addView(scroller, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
 
+        // Divider between the 3 VN suggestions and the pinned 4th clipboard option.
+        val cDivider = View(ctx).apply { visibility = View.GONE }
+        val cDivLp = LinearLayout.LayoutParams(dp(ctx, 1), dp(ctx, 18)).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            marginStart = dp(ctx, 2)
+            marginEnd = dp(ctx, 4)
+        }
+        root.addView(cDivider, cDivLp)
+
+        // Persistent clipped 4th option (right-pinned during VN typing; centered full pill when idle).
+        val clipContainer = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(ctx, 8), dp(ctx, 4), dp(ctx, 8), dp(ctx, 4))
+            isClickable = true
+            isFocusable = false
+            setOnClickListener { onClipboardPaste(currentSuggestions.isNotEmpty()) }
+            setOnLongClickListener { onClipboardDismiss(); true }
+        }
+        val clipLabel = TextView(ctx).apply {
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(ctx, 84)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val closeBtn = TextView(ctx).apply {
+            text = "\u00D7"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            gravity = Gravity.CENTER
+            setPadding(dp(ctx, 6), dp(ctx, 2), dp(ctx, 4), dp(ctx, 2))
+            isClickable = true
+            isFocusable = false
+            setOnClickListener { onClipboardDismiss() }
+        }
+        clipContainer.addView(clipLabel, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        clipContainer.addView(closeBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val clipParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            marginEnd = dp(ctx, 2)
+        }
+        root.addView(clipContainer, clipParams)
+
+        scrollView = scroller
+        candidateRow = row
+        clipDivider = cDivider
         clipSlot = clipContainer
         clipText = clipLabel
         clipClose = closeBtn
-        scrollView = scroller
-        candidateRow = row
         return root
     }
 
     private fun render() {
         val bar = stripRoot ?: return
         val ctx = bar.context
-        val clip = currentClip
         val suggestions = currentSuggestions
-        if (clip == null && suggestions.isEmpty()) {
+        val hasSuggestions = suggestions.isNotEmpty()
+        val activeClip = if (hasSuggestions) currentPersistentClip else currentIdleClip
+        if (!hasSuggestions && activeClip == null) {
             bar.visibility = View.GONE
             return
         }
@@ -318,25 +336,46 @@ internal class SuggestionStripBar(
         val palette = cachedPalette ?: resolvePalette(ctx).also { cachedPalette = it }
         applyTheme(ctx, palette)
 
+        val scroller = scrollView
+        val cDivider = clipDivider
         val cSlot = clipSlot
         val cText = clipText
-        val scroller = scrollView
-        if (cSlot != null && cText != null) {
-            if (clip != null) {
-                cText.maxWidth = dp(ctx, if (suggestions.isEmpty()) 220 else 128)
-                cText.text = "\uD83D\uDCCB ${clip.preview}"
+        val cClose = clipClose
+
+        if (scroller != null) {
+            scroller.visibility = if (hasSuggestions) View.VISIBLE else View.GONE
+        }
+        if (cDivider != null) {
+            cDivider.visibility = if (hasSuggestions && activeClip != null) View.VISIBLE else View.GONE
+        }
+        if (cSlot != null && cText != null && cClose != null) {
+            if (activeClip != null) {
+                if (hasSuggestions) {
+                    // Clipped 4th option pinned on right: compact width so 3 VN chips stay readable even on narrow screens.
+                    val screenDp = ctx.resources.displayMetrics.widthPixels / ctx.resources.displayMetrics.density
+                    cText.maxWidth = dp(ctx, if (screenDp < 360f) 66 else 84)
+                    cText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    cClose.visibility = View.GONE
+                    cSlot.setPadding(dp(ctx, 6), dp(ctx, 4), dp(ctx, 6), dp(ctx, 4))
+                } else {
+                    // Centered Fcitx5 fresh-clip pill when idle.
+                    cText.maxWidth = dp(ctx, 210)
+                    cText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    cClose.visibility = View.VISIBLE
+                    cSlot.setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 4), dp(ctx, 4))
+                }
+                cText.text = "\uD83D\uDCCB ${activeClip.preview}"
                 cSlot.visibility = View.VISIBLE
             } else {
                 cSlot.visibility = View.GONE
             }
         }
-        if (scroller != null) {
-            scroller.visibility = if (suggestions.isEmpty()) View.GONE else View.VISIBLE
-        }
-        bar.gravity = if (suggestions.isEmpty()) Gravity.CENTER else Gravity.CENTER_VERTICAL
+        bar.gravity = if (hasSuggestions) Gravity.CENTER_VERTICAL else Gravity.CENTER
 
-        val count = minOf(suggestions.size, chipPool.size)
-        val equalWeight = count in 1..3 && clip == null
+        // Cap visible VN suggestions to 3 when the clipped 4th clipboard option is pinned on the right.
+        val maxVisible = if (hasSuggestions && activeClip != null) SUGGESTIONS_WITH_CLIP else MAX_CHIPS
+        val count = minOf(suggestions.size, maxVisible, chipPool.size)
+        val equalWeight = count in 1..3
         for (i in 0 until chipPool.size) {
             val chip = chipPool[i]
             if (i < count) {
@@ -380,7 +419,7 @@ internal class SuggestionStripBar(
 
     private fun syncBoundsAndVisibility() {
         val bar = stripRoot ?: return
-        val hasContent = currentClip != null || currentSuggestions.isNotEmpty()
+        val hasContent = currentSuggestions.isNotEmpty() || currentIdleClip != null
         if (!hasContent) {
             bar.visibility = View.GONE
             return
@@ -480,11 +519,12 @@ internal class SuggestionStripBar(
         lastSurfaceColor = palette.surface
         cachedPalette = palette
         stripRoot?.setBackgroundColor(palette.surface)
-        clipSlot?.background = makeChipRipple(ctx, palette.clipBg, palette.ripple, 18)
+        clipSlot?.background = makeChipRipple(ctx, palette.clipBg, palette.ripple, 16)
         clipText?.setTextColor(palette.clipText)
         clipClose?.setTextColor(palette.clipText)
+        clipDivider?.setBackgroundColor(palette.divider)
         dividerPool.forEach { it.setBackgroundColor(palette.divider) }
-        boundItems.fill(null) // Force chip text/ripple refresh on next render.
+        boundItems.fill(null)
     }
 
     private fun resolvePalette(ctx: Context): Palette {
@@ -554,5 +594,6 @@ internal class SuggestionStripBar(
 
     companion object {
         private const val MAX_CHIPS = 6
+        private const val SUGGESTIONS_WITH_CLIP = 3
     }
 }

@@ -9,7 +9,7 @@ import org.luckypray.dexkit.DexKitCacheBridge
 import org.luckypray.dexkit.query.matchers.MethodMatcher
 
 internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.RecyclableBridge, private val loader: ClassLoader) {
-    companion object { const val REVISION = "semantic6" }
+    companion object { const val REVISION = "semantic7" }
 
     private val start = System.nanoTime()
     private var queries = 0
@@ -153,6 +153,24 @@ internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.Recyclabl
         put("press",press)
         require(deadFields.contains(press))
         put("physical",one("physical",MethodMatcher.create().declaredClass(event).returnType(bool).paramCount(0).usingNumbers(listOf(7,9))))
+        // Optional quick language switcher roles (gracefully skipped if host layout changes).
+        runCatching {
+            val setCurrent = one("setCurrentEntry", MethodMatcher.create()
+                .usingEqStrings("setCurrentInputMethodEntry is called before initialized")
+                .returnType(void).paramCount(2))
+            var invoked = emptyList<Method>()
+            bridge.withBridge { native ->
+                invoked = native.findMethod(org.luckypray.dexkit.query.FindMethod.create()
+                    .matcher(MethodMatcher.create(setCurrent)))
+                    .single().invokes.mapNotNull { runCatching { it.getMethodInstance(loader) }.getOrNull() }
+            }
+            val enabled = unique("enabledEntries", invoked.filter {
+                Modifier.isStatic(it.modifiers) && it.parameterCount == 0 &&
+                    List::class.java.isAssignableFrom(it.returnType)
+            }.distinct())
+            put("setCurrentEntry", setCurrent)
+            put("enabledEntries", enabled)
+        }
         return symbols.toMap()
     }
 }

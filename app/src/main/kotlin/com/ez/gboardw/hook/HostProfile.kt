@@ -13,11 +13,14 @@ internal object HostProfile {
         "composerPending", "composerOverride", "ownChange", "eventKind", "press", "actions", "modifiers",
         "physical", "code", "payload", "editor", "replaceText", "surroundingText", "snapshotBefore", "snapshotSelected",
         "snapshotAfter", "snapshotOffset")
+    val optionalRoles = setOf("setCurrentEntry", "enabledEntries")
     val rolesHash: String by lazy { sha256(roles.sorted().joinToString(",").toByteArray()) }
     private val IME_ID_REGEX = Regex("(?:[,{]\\s*)stringId=([^,}]+)")
 
     fun preflight(descriptors: Map<String,String>, loader: ClassLoader): Access {
-        require(descriptors.keys == roles) { "Incomplete descriptor group" }
+        require(descriptors.keys.containsAll(roles) && (descriptors.keys - roles).all { it in optionalRoles }) {
+            "Incomplete descriptor group"
+        }
         val methods = mutableMapOf<String,Method>()
         val fields = mutableMapOf<String,Field>()
         descriptors.forEach { (role, descriptor) ->
@@ -30,7 +33,7 @@ internal object HostProfile {
                 val type = MethodType.fromMethodDescriptorString(member.substring(open), loader)
                 val method = owner.getDeclaredMethod(member.substring(0, open), *type.parameterArray())
                 require(method.returnType == type.returnType())
-                require(Modifier.isStatic(method.modifiers) == (role == "ownChange"))
+                require(Modifier.isStatic(method.modifiers) == (role == "ownChange" || role == "enabledEntries"))
                 require(role == "managerReceiver" || !method.isBridge && !method.isSynthetic)
                 method.isAccessible = true; methods[role] = method
             } else {
@@ -127,6 +130,7 @@ internal object HostProfile {
 
 internal class Access(private val methods: Map<String,Method>, private val fields: Map<String,Field>) {
     fun method(role: String) = methods.getValue(role)
+    fun optionalMethod(role: String): Method? = methods[role]
     fun field(role: String) = fields.getValue(role)
 }
 

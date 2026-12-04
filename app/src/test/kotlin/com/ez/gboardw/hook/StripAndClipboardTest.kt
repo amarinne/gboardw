@@ -7,6 +7,7 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.util.Locale
 
 class StripAndClipboardTest {
     @get:Rule val temp = TemporaryFolder()
@@ -146,7 +147,46 @@ class StripAndClipboardTest {
         assertTrue(tracker.onClipObserved("hello", false, t2, t2))
         assertTrue(tracker.dismiss())
         assertNull(tracker.current(t2 + 100L))
+        assertNull(tracker.persistent())
         assertFalse(tracker.onClipObserved("hello", false, t2, t2 + 200L))
         assertTrue(tracker.onClipObserved("world", false, t2 + 500L, t2 + 500L))
+    }
+
+    @Test fun persistentClipboardSlotSurvivesTimeoutAndRepeatQuickPastes() {
+        val tracker = ClipboardTracker(timeoutMs = 120_000L)
+        val t0 = 5_000_000L
+
+        // Even an older pre-existing clip (copied 10 minutes ago) populates the persistent 4th slot.
+        assertTrue(tracker.onClipObserved("quick paste me", false, t0 - 600_000L, t0))
+        assertNull(tracker.current(t0)) // Idle banner stays hidden for old clips.
+        assertEquals("quick paste me", tracker.persistent()?.text)
+
+        // Repeat quick-pastes from the persistent 4th slot keep it available.
+        assertEquals("quick paste me", tracker.consume(keepPersistent = true))
+        assertEquals("quick paste me", tracker.persistent()?.text)
+        assertEquals("quick paste me", tracker.consume(keepPersistent = true))
+
+        // Explicit dismiss removes it from both surfaces until a new clip arrives.
+        assertTrue(tracker.dismiss())
+        assertNull(tracker.persistent())
+        assertFalse(tracker.onClipObserved("quick paste me", false, t0 - 600_000L, t0 + 1_000L))
+        assertTrue(tracker.onClipObserved("newer clip", false, t0 + 2_000L, t0 + 2_000L))
+        assertEquals("newer clip", tracker.persistent()?.text)
+    }
+
+    @Test fun languagePopupLabelsAndGridColumnsFormatSixLanguagesCleanly() {
+        assertEquals("EN" to "US", LanguageSwitcher.formatLabel(Locale.forLanguageTag("en-US"), false))
+        assertEquals("EN" to "GB", LanguageSwitcher.formatLabel(Locale.forLanguageTag("en-GB"), true))
+        assertEquals("VI" to "Việt", LanguageSwitcher.formatLabel(Locale.forLanguageTag("vi-VN"), false))
+        assertEquals("JA" to "日本", LanguageSwitcher.formatLabel(Locale.forLanguageTag("ja-JP"), false))
+        assertEquals("RU" to "Рус", LanguageSwitcher.formatLabel(Locale.forLanguageTag("ru-RU"), false))
+        assertEquals("KO" to "한국", LanguageSwitcher.formatLabel(Locale.forLanguageTag("ko-KR"), false))
+        assertEquals("ZH" to "中文", LanguageSwitcher.formatLabel(Locale.forLanguageTag("zh-CN"), false))
+
+        assertEquals(2, LanguagePopupMenu.gridColumns(2))
+        assertEquals(3, LanguagePopupMenu.gridColumns(3))
+        assertEquals(2, LanguagePopupMenu.gridColumns(4))
+        assertEquals(3, LanguagePopupMenu.gridColumns(5))
+        assertEquals(3, LanguagePopupMenu.gridColumns(6))
     }
 }
