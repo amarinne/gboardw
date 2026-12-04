@@ -8,38 +8,48 @@ internal data class ClipboardChip(
 )
 
 /**
- * Fcitx5-style clipboard suggestion state machine:
- * - Tracks the newest copied text clip with a generous timeout (120s default).
- * - Deduplicates repeated notifications and never resurrects a pasted or dismissed clip.
- * - Masks sensitive clips (Android EXTRA_IS_SENSITIVE) while remaining one-tap pasteable.
+ * Fcitx5-style clipboard state machine supporting two surfaces:
+ * - Persistent 4th option inside the active VN suggestion strip (no timeout, survives repeat
+ *   quick-pastes, cleared only by explicit dismiss or a newer clipboard item).
+ * - Fresh idle pill (120s default window when no suggestions are active; hides on paste/dismiss
+ *   so Gboard's toolbar remains unobstructed when idle).
  */
 internal class ClipboardTracker(private val timeoutMs: Long = DEFAULT_TIMEOUT_MS) {
-    private var active: ClipboardChip? = null
+    private var latest: ClipboardChip? = null
+    private var freshActive: ClipboardChip? = null
     private var lastObservedKey: String = ""
-    private var lastConsumedKey: String = ""
+    private var lastFreshConsumedKey: String = ""
+    private var lastDismissedKey: String = ""
 
     @Synchronized
     fun onClipObserved(text: String?, sensitive: Boolean, clipTimestampMs: Long, nowMs: Long): Boolean {
         if (text.isNullOrBlank()) return false
         val effectiveTs = if (clipTimestampMs > 0L) clipTimestampMs else nowMs
-        if (timeoutMs > 0L && nowMs - effectiveTs >= timeoutMs) return false
         val key = clipKey(text, effectiveTs)
-        if (key == lastObservedKey || key == lastConsumedKey) return false
+        if (key == lastObservedKey || key == lastDismissedKey) return false
         lastObservedKey = key
-        active = ClipboardChip(
+        val chip = ClipboardChip(
             text = text,
             preview = formatPreview(text, sensitive),
             sensitive = sensitive,
             timestampMs = effectiveTs,
         )
+        latest = chip
+        val fresh = (timeoutMs <= 0L || nowMs - effectiveTs < timeoutMs) && key != lastFreshConsumedKey
+        freshActive = if (fresh) chip else null
         return true
     }
 
+    /** Persistent latest clip for the clipped 4th option in the VN suggestion strip. */
+    @Synchronized
+    fun persistent(): ClipboardChip? = latest
+
+    /** Fresh clip for the idle Fcitx5 banner when no VN suggestions are shown. */
     @Synchronized
     fun current(nowMs: Long): ClipboardChip? {
-        val chip = active ?: return null
+        val chip = freshActive ?: return null
         if (timeoutMs > 0L && nowMs - chip.timestampMs >= timeoutMs) {
-            active = null
+            freshActive = null
             return null
         }
         return chip
@@ -47,29 +57,33 @@ internal class ClipboardTracker(private val timeoutMs: Long = DEFAULT_TIMEOUT_MS
 
     @Synchronized
     fun remainingMs(nowMs: Long): Long {
-        val chip = active ?: return 0L
+        val chip = freshActive ?: return 0L
         if (timeoutMs <= 0L) return -1L
         val rem = timeoutMs - (nowMs - chip.timestampMs)
         if (rem <= 0L) {
-            active = null
+            freshActive = null
             return 0L
         }
         return rem
     }
 
     @Synchronized
-    fun consume(): String? {
-        val chip = active ?: return null
-        lastConsumedKey = clipKey(chip.text, chip.timestampMs)
-        active = null
+    fun consume(keepPersistent: Boolean = false): String? {
+        val chip = if (keepPersistent) (latest ?: freshActive) else (freshActive ?: latest)
+        if (chip == null) return null
+        val key = clipKey(chip.text, chip.timestampMs)
+        lastFreshConsumedKey = key
+        freshActive = null
         return chip.text
     }
 
     @Synchronized
     fun dismiss(): Boolean {
-        val chip = active ?: return false
-        lastConsumedKey = clipKey(chip.text, chip.timestampMs)
-        active = null
+        val chip = freshActive ?: latest ?: return false
+        lastDismissedKey = clipKey(chip.text, chip.timestampMs)
+        lastFreshConsumedKey = lastDismissedKey
+        freshActive = null
+        latest = null
         return true
     }
 
