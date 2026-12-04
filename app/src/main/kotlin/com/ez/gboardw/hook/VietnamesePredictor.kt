@@ -76,18 +76,28 @@ internal class VietnamesePredictor(private val storageFile: File? = null) {
             }
             if (++dirtyCount >= 8) {
                 dirtyCount = 0
-                saveUserBigramsLocked()
+                val snapshot = snapshotBigramsLocked()
+                writeAsync(snapshot)
             }
         }
     }
 
     fun flush() {
-        synchronized(userBigrams) {
-            if (dirtyCount > 0) {
-                dirtyCount = 0
-                saveUserBigramsLocked()
-            }
+        val snapshot = synchronized(userBigrams) {
+            if (dirtyCount <= 0) return
+            dirtyCount = 0
+            snapshotBigramsLocked()
         }
+        writeSnapshot(snapshot)
+    }
+
+    fun flushAsync() {
+        val snapshot = synchronized(userBigrams) {
+            if (dirtyCount <= 0) return
+            dirtyCount = 0
+            snapshotBigramsLocked()
+        }
+        writeAsync(snapshot)
     }
 
     private fun nextWordRankMap(prevLower: String): Map<String, Int> {
@@ -150,20 +160,40 @@ internal class VietnamesePredictor(private val storageFile: File? = null) {
         }
     }
 
-    private fun saveUserBigramsLocked() {
+    private val ioLock = Any()
+
+    private fun snapshotBigramsLocked(): List<String> {
+        val lines = ArrayList<String>()
+        userBigrams.forEach { (prev, nexts) ->
+            nexts.forEach { (next, count) ->
+                lines.add("$prev\t$next\t$count")
+            }
+        }
+        return lines
+    }
+
+    private fun writeAsync(lines: List<String>) {
+        if (storageFile == null) return
+        Thread({ writeSnapshot(lines) }, "GboardWBigramSave").apply { isDaemon = true }.start()
+    }
+
+    private fun writeSnapshot(lines: List<String>) {
         val file = storageFile ?: return
-        runCatching {
-            file.parentFile?.mkdirs()
-            val temp = File(file.parentFile, file.name + ".new")
-            temp.bufferedWriter().use { out ->
-                userBigrams.forEach { (prev, nexts) ->
-                    nexts.forEach { (next, count) ->
-                        out.write(prev); out.write('\t'.code); out.write(next); out.write('\t'.code)
-                        out.write(count.toString()); out.newLine()
+        synchronized(ioLock) {
+            runCatching {
+                file.parentFile?.mkdirs()
+                val temp = File(file.parentFile, file.name + ".new")
+                temp.bufferedWriter().use { out ->
+                    lines.forEach { line ->
+                        out.write(line)
+                        out.newLine()
                     }
                 }
+                if (!temp.renameTo(file)) {
+                    temp.copyTo(file, overwrite = true)
+                    temp.delete()
+                }
             }
-            temp.renameTo(file)
         }
     }
 

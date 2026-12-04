@@ -21,8 +21,9 @@ import java.lang.ref.WeakReference
 
 /**
  * Native-themed overlay docked cleanly inside Gboard's header slot (between Gboard's
- * left toolbar button and right voice button). Hides completely (View.GONE) when neither
- * a fresh Fcitx5-style clipboard chip nor Laban-style Vietnamese suggestions are active.
+ * left toolbar button and right voice/power key). Uses pooled views so updates never
+ * churn the View hierarchy or allocate drawables per keystroke, and hides (View.GONE)
+ * when neither a fresh Fcitx5-style clipboard chip nor Laban-style VN suggestions exist.
  */
 internal class SuggestionStripBar(
     private val onSuggestionTap: (SuggestionItem) -> Unit,
@@ -37,34 +38,55 @@ internal class SuggestionStripBar(
     private var clipClose: TextView? = null
     private var scrollView: HorizontalScrollView? = null
     private var candidateRow: LinearLayout? = null
+    private val chipPool = ArrayList<TextView>(MAX_CHIPS)
+    private val dividerPool = ArrayList<View>(MAX_CHIPS - 1)
+    private val boundItems = arrayOfNulls<SuggestionItem>(MAX_CHIPS)
+
+    private var idsResolved = false
+    private var headerId = 0
     private var accessMenuId = 0
+    private var powerKeyId = 0
     private var voiceKeyId = 0
     private var exprHeaderId = 0
     private var clipBackId = 0
 
     private var currentClip: ClipboardChip? = null
     private var currentSuggestions: List<SuggestionItem> = emptyList()
+    private var cachedPalette: Palette? = null
     private var lastSurfaceColor: Int? = null
+    private var lastAttachReason = "unattached"
+    private var lastStartInset = 0
+    private var lastEndInset = 0
 
     private val layoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
         syncBoundsAndVisibility()
     }
 
-    fun attach(inputView: View) {
-        val ctx = inputView.context
-        val res = ctx.resources
-        val headerId = res.getIdentifier("keyboard_header_view_holder", "id", EngineHook.TARGET)
-        accessMenuId = res.getIdentifier("key_pos_header_access_points_menu", "id", EngineHook.TARGET)
-        voiceKeyId = res.getIdentifier("key_pos_header_voice", "id", EngineHook.TARGET)
-        exprHeaderId = res.getIdentifier("keyboard_expression_header_container", "id", EngineHook.TARGET)
-        clipBackId = res.getIdentifier("key_pos_clipboard_back_to_default", "id", EngineHook.TARGET)
+    fun needsAttach(): Boolean {
+        val bar = stripRoot ?: return true
+        val header = headerHolderRef?.get() ?: return true
+        val host = hostViewRef?.get() ?: return true
+        return bar.parent !== host || !bar.isAttachedToWindow || !header.isAttachedToWindow
+    }
 
-        val headerHolder = if (headerId != 0) inputView.findViewById<ViewGroup>(headerId) else null
-        val baseArea = findOverlayHost(inputView, headerHolder) ?: return
+    fun attach(root: View): Boolean {
+        val ctx = root.context
+        resolveIds(ctx)
 
-        if (hostViewRef?.get() === baseArea && stripRoot?.parent === baseArea) {
+        val headerHolder = findHeaderHolder(root)
+        if (headerHolder == null) {
+            lastAttachReason = "no_header:${root.javaClass.simpleName}"
+            return false
+        }
+        val baseArea = findOverlayHost(headerHolder)
+        if (baseArea == null) {
+            lastAttachReason = "no_frame:${headerHolder.parent?.javaClass?.simpleName}"
+            return false
+        }
+
+        if (hostViewRef?.get() === baseArea && headerHolderRef?.get() === headerHolder && stripRoot?.parent === baseArea) {
             syncBoundsAndVisibility()
-            return
+            return true
         }
 
         detach()
@@ -77,12 +99,15 @@ internal class SuggestionStripBar(
         )
         baseArea.addView(bar, params)
         hostViewRef = WeakReference(baseArea)
-        headerHolderRef = headerHolder?.let(::WeakReference)
-        headerHolder?.addOnLayoutChangeListener(layoutListener)
+        headerHolderRef = WeakReference(headerHolder)
+        headerHolder.addOnLayoutChangeListener(layoutListener)
         stripRoot = bar
         lastSurfaceColor = null
+        cachedPalette = null
+        lastAttachReason = "ok"
         applyTheme(ctx)
         render()
+        return true
     }
 
     fun detach() {
@@ -98,6 +123,9 @@ internal class SuggestionStripBar(
         clipClose = null
         scrollView = null
         candidateRow = null
+        chipPool.clear()
+        dividerPool.clear()
+        boundItems.fill(null)
     }
 
     fun update(clip: ClipboardChip?, suggestions: List<SuggestionItem>) {
@@ -108,17 +136,68 @@ internal class SuggestionStripBar(
 
     fun refreshThemeAndBounds() {
         val bar = stripRoot ?: return
+        lastSurfaceColor = null
+        cachedPalette = null
         applyTheme(bar.context)
         syncBoundsAndVisibility()
     }
 
-    private fun findOverlayHost(inputView: View, headerHolder: ViewGroup?): FrameLayout? {
-        val parent = headerHolder?.parent as? View
-        val grandParent = parent?.parent
-        if (grandParent is FrameLayout) return grandParent
-        val tagged = inputView.findViewWithTag<View>(".keyboard-base-area")
-        if (tagged is FrameLayout) return tagged
-        return inputView as? FrameLayout
+    fun debugState(): String {
+        val bar = stripRoot
+        val header = headerHolderRef?.get()
+        val host = hostViewRef?.get()
+        return if (bar == null || header == null || host == null) {
+            lastAttachReason
+        } else {
+            val lp = bar.layoutParams as? FrameLayout.LayoutParams
+            "ok host=${host.javaClass.simpleName} hdr=${header.width}x${header.height}@${lp?.topMargin ?: -1} " +
+                "insets=${lastStartInset}/${lastEndInset} vis=${bar.visibility} " +
+                "items=${currentSuggestions.size} clip=${currentClip != null}"
+        }
+    }
+
+    private fun resolveIds(ctx: Context) {
+        if (idsResolved) return
+        idsResolved = true
+        val res = ctx.resources
+        headerId = res.getIdentifier("keyboard_header_view_holder", "id", EngineHook.TARGET)
+        accessMenuId = res.getIdentifier("key_pos_header_access_points_menu", "id", EngineHook.TARGET)
+        powerKeyId = res.getIdentifier("key_pos_header_power_key", "id", EngineHook.TARGET)
+        voiceKeyId = res.getIdentifier("key_pos_header_voice", "id", EngineHook.TARGET)
+        exprHeaderId = res.getIdentifier("keyboard_expression_header_container", "id", EngineHook.TARGET)
+        clipBackId = res.getIdentifier("key_pos_clipboard_back_to_default", "id", EngineHook.TARGET)
+    }
+
+    private fun findHeaderHolder(root: View): ViewGroup? {
+        if (headerId != 0) {
+            val byId = root.findViewById<View>(headerId) as? ViewGroup
+            if (byId != null) return byId
+        }
+        val base = root.findViewWithTag<View>(".keyboard-base-area") as? ViewGroup
+        if (base != null) {
+            return findFirstKeyboardViewHolder(base)
+        }
+        return findFirstKeyboardViewHolder(root)
+    }
+
+    private fun findFirstKeyboardViewHolder(node: View): ViewGroup? {
+        if (node is ViewGroup) {
+            if (node.javaClass.simpleName == "KeyboardViewHolder") return node
+            for (i in 0 until node.childCount) {
+                val found = findFirstKeyboardViewHolder(node.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    private fun findOverlayHost(headerHolder: ViewGroup): FrameLayout? {
+        var p = headerHolder.parent
+        while (p is View) {
+            if (p is FrameLayout) return p
+            p = p.parent
+        }
+        return null
     }
 
     private fun buildStripView(ctx: Context): LinearLayout {
@@ -145,7 +224,7 @@ internal class SuggestionStripBar(
         val clipLabel = TextView(ctx).apply {
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(ctx, 136)
+            maxWidth = dp(ctx, 128)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER_VERTICAL
@@ -171,11 +250,44 @@ internal class SuggestionStripBar(
         }
         root.addView(clipContainer, clipParams)
 
-        // Laban-style horizontally scrollable Vietnamese candidate strip.
+        // Laban-style horizontally scrollable Vietnamese candidate strip with pooled views.
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        for (idx in 0 until MAX_CHIPS) {
+            if (idx > 0) {
+                val divider = View(ctx).apply { visibility = View.GONE }
+                val divLp = LinearLayout.LayoutParams(dp(ctx, 1), dp(ctx, 18)).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                row.addView(divider, divLp)
+                dividerPool.add(divider)
+            }
+            val slotIndex = idx
+            val chip = TextView(ctx).apply {
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER
+                visibility = View.GONE
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+                minWidth = dp(ctx, 56)
+                setPadding(dp(ctx, 14), dp(ctx, 4), dp(ctx, 14), dp(ctx, 4))
+                isClickable = true
+                isFocusable = false
+                setOnClickListener {
+                    boundItems[slotIndex]?.let(onSuggestionTap)
+                }
+            }
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT
+            ).apply {
+                setMargins(dp(ctx, 2), dp(ctx, 4), dp(ctx, 2), dp(ctx, 4))
+            }
+            row.addView(chip, lp)
+            chipPool.add(chip)
+        }
+
         val scroller = HorizontalScrollView(ctx).apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -196,15 +308,15 @@ internal class SuggestionStripBar(
     private fun render() {
         val bar = stripRoot ?: return
         val ctx = bar.context
-        val palette = resolvePalette(ctx)
-        applyTheme(ctx, palette)
-
         val clip = currentClip
         val suggestions = currentSuggestions
         if (clip == null && suggestions.isEmpty()) {
             bar.visibility = View.GONE
             return
         }
+
+        val palette = cachedPalette ?: resolvePalette(ctx).also { cachedPalette = it }
+        applyTheme(ctx, palette)
 
         val cSlot = clipSlot
         val cText = clipText
@@ -223,54 +335,45 @@ internal class SuggestionStripBar(
         }
         bar.gravity = if (suggestions.isEmpty()) Gravity.CENTER else Gravity.CENTER_VERTICAL
 
-        val row = candidateRow
-        if (row != null) {
-            row.removeAllViews()
-            suggestions.forEachIndexed { idx, item ->
-                if (idx > 0) {
-                    val divider = View(ctx).apply {
-                        setBackgroundColor(palette.divider)
-                    }
-                    val divLp = LinearLayout.LayoutParams(dp(ctx, 1), dp(ctx, 18)).apply {
-                        gravity = Gravity.CENTER_VERTICAL
-                    }
-                    row.addView(divider, divLp)
-                }
-                val chip = TextView(ctx).apply {
-                    text = item.text
-                    isSingleLine = true
-                    ellipsize = TextUtils.TruncateAt.END
-                    gravity = Gravity.CENTER
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-                    setTextColor(if (item.isPrimary) palette.primaryText else palette.text)
-                    typeface = if (item.isPrimary) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                    minWidth = dp(ctx, 56)
-                    setPadding(dp(ctx, 14), dp(ctx, 4), dp(ctx, 14), dp(ctx, 4))
-                    background = makeChipRipple(
+        val count = minOf(suggestions.size, chipPool.size)
+        val equalWeight = count in 1..3 && clip == null
+        for (i in 0 until chipPool.size) {
+            val chip = chipPool[i]
+            if (i < count) {
+                val item = suggestions[i]
+                val prev = boundItems[i]
+                boundItems[i] = item
+                if (prev?.text != item.text) chip.text = item.text
+                if (prev == null || prev.isPrimary != item.isPrimary) {
+                    chip.setTextColor(if (item.isPrimary) palette.primaryText else palette.text)
+                    chip.typeface = if (item.isPrimary) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    chip.background = makeChipRipple(
                         ctx = ctx,
                         fillColor = if (item.isPrimary) palette.primaryChipBg else Color.TRANSPARENT,
                         rippleColor = palette.ripple,
                         radiusDp = 16,
                     )
-                    isClickable = true
-                    isFocusable = false
-                    setOnClickListener { onSuggestionTap(item) }
                 }
-                val lp = if (suggestions.size <= 3 && clip == null) {
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                        setMargins(dp(ctx, 2), dp(ctx, 4), dp(ctx, 2), dp(ctx, 4))
-                    }
-                } else {
-                    LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT
-                    ).apply {
-                        setMargins(dp(ctx, 2), dp(ctx, 4), dp(ctx, 2), dp(ctx, 4))
-                    }
+                val lp = chip.layoutParams as LinearLayout.LayoutParams
+                val targetWidth = if (equalWeight) 0 else ViewGroup.LayoutParams.WRAP_CONTENT
+                val targetWeight = if (equalWeight) 1f else 0f
+                if (lp.width != targetWidth || lp.weight != targetWeight) {
+                    lp.width = targetWidth
+                    lp.weight = targetWeight
+                    chip.layoutParams = lp
                 }
-                row.addView(chip, lp)
+                chip.visibility = View.VISIBLE
+            } else {
+                boundItems[i] = null
+                if (chip.visibility != View.GONE) chip.visibility = View.GONE
             }
-            scrollView?.scrollTo(0, 0)
+            if (i > 0) {
+                val div = dividerPool[i - 1]
+                val targetVis = if (i < count) View.VISIBLE else View.GONE
+                if (div.visibility != targetVis) div.visibility = targetVis
+            }
         }
+        if (count > 0) scrollView?.scrollTo(0, 0)
 
         syncBoundsAndVisibility()
     }
@@ -282,31 +385,31 @@ internal class SuggestionStripBar(
             bar.visibility = View.GONE
             return
         }
-        val header = headerHolderRef?.get()
-        val host = hostViewRef?.get()
-        if (header != null) {
-            if (header.visibility != View.VISIBLE || header.height <= 0 || isHostPanelOpen(header)) {
-                bar.visibility = View.GONE
-                return
-            }
-            val lp = bar.layoutParams as? FrameLayout.LayoutParams
-            if (lp != null) {
-                val startInset = computeStartInset(header)
-                val endInset = computeEndInset(header)
-                val topInset = if (host != null) topInAncestor(header, host) ?: header.top else header.top
-                val height = header.height
-                if (lp.height != height || lp.topMargin != topInset ||
-                    lp.leftMargin != startInset || lp.rightMargin != endInset) {
-                    lp.height = height
-                    lp.topMargin = topInset
-                    lp.leftMargin = startInset
-                    lp.rightMargin = endInset
-                    bar.layoutParams = lp
-                }
+        val header = headerHolderRef?.get() ?: return
+        val host = hostViewRef?.get() ?: return
+        if (header.visibility != View.VISIBLE || header.height <= 0 || header.width <= 0 || isHostPanelOpen(header)) {
+            bar.visibility = View.GONE
+            return
+        }
+        val lp = bar.layoutParams as? FrameLayout.LayoutParams
+        if (lp != null) {
+            val startInset = computeStartInset(header)
+            val endInset = computeEndInset(header)
+            lastStartInset = startInset
+            lastEndInset = endInset
+            val topInset = topInAncestor(header, host) ?: header.top
+            val height = header.height
+            if (lp.height != height || lp.topMargin != topInset ||
+                lp.leftMargin != startInset || lp.rightMargin != endInset) {
+                lp.height = height
+                lp.topMargin = topInset
+                lp.leftMargin = startInset
+                lp.rightMargin = endInset
+                bar.layoutParams = lp
             }
         }
-        bar.visibility = View.VISIBLE
-        bar.bringToFront()
+        if (bar.visibility != View.VISIBLE) bar.visibility = View.VISIBLE
+        if (host.indexOfChild(bar) != host.childCount - 1) bar.bringToFront()
     }
 
     private fun isHostPanelOpen(header: ViewGroup): Boolean {
@@ -329,15 +432,16 @@ internal class SuggestionStripBar(
     }
 
     private fun computeEndInset(header: ViewGroup): Int {
-        val voice = if (voiceKeyId != 0) header.findViewById<View>(voiceKeyId) else null
-        if (voice != null && voice.isShown && voice.width > 0) {
-            val left = leftInAncestor(voice, header)
+        val rightKey = (if (powerKeyId != 0) header.findViewById<View>(powerKeyId) else null)
+            ?: (if (voiceKeyId != 0) header.findViewById<View>(voiceKeyId) else null)
+        if (rightKey != null && rightKey.isShown && rightKey.width > 0) {
+            val left = leftInAncestor(rightKey, header)
             if (left != null && left > header.width * 2 / 3) {
                 val inset = header.width - left
                 if (inset in 1..(header.width / 3)) return inset
             }
         }
-        return 0
+        return if (header.width > dp(header.context, 200)) dp(header.context, 48) else 0
     }
 
     private fun leftInAncestor(view: View, ancestor: View): Int? {
@@ -374,10 +478,13 @@ internal class SuggestionStripBar(
     private fun applyTheme(ctx: Context, palette: Palette = resolvePalette(ctx)) {
         if (lastSurfaceColor == palette.surface && stripRoot?.background != null) return
         lastSurfaceColor = palette.surface
+        cachedPalette = palette
         stripRoot?.setBackgroundColor(palette.surface)
         clipSlot?.background = makeChipRipple(ctx, palette.clipBg, palette.ripple, 18)
         clipText?.setTextColor(palette.clipText)
         clipClose?.setTextColor(palette.clipText)
+        dividerPool.forEach { it.setBackgroundColor(palette.divider) }
+        boundItems.fill(null) // Force chip text/ripple refresh on next render.
     }
 
     private fun resolvePalette(ctx: Context): Palette {
@@ -444,4 +551,8 @@ internal class SuggestionStripBar(
 
     private fun dp(ctx: Context, value: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), ctx.resources.displayMetrics).toInt()
+
+    companion object {
+        private const val MAX_CHIPS = 6
+    }
 }

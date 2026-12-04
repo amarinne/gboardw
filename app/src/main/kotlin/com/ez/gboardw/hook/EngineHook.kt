@@ -55,13 +55,19 @@ class EngineHook : IXposedHookLoadPackage {
     private var directory: File? = null
     private var appContext: Context? = null
     private var imsRef: WeakReference<InputMethodService>? = null
+    private var lastInputViewRef: WeakReference<View>? = null
     private var clipboardManager: ClipboardManager? = null
     private val clipboardTracker = ClipboardTracker()
     private var predictor: VietnamesePredictor? = null
     private var mainHandler: Handler? = null
     private var stripBar: SuggestionStripBar? = null
     private var lastCommittedWord = ""
-    private val clipExpiryRunnable = Runnable { refreshStrip() }
+    @Volatile private var stripRefreshPending = false
+    private val stripRefreshRunnable = Runnable {
+        stripRefreshPending = false
+        refreshStripNow()
+    }
+    private val clipExpiryRunnable = Runnable { scheduleStripRefresh() }
 
     override fun handleLoadPackage(p: XC_LoadPackage.LoadPackageParam) {
         if (p.packageName != TARGET || p.processName != TARGET) return
@@ -87,9 +93,25 @@ class EngineHook : IXposedHookLoadPackage {
                         val ims = param.thisObject as? InputMethodService ?: return
                         val view = param.args[0] as? View ?: return
                         imsRef = WeakReference(ims)
+                        lastInputViewRef = WeakReference(view)
                         runCatching {
-                            ensureStripBar().attach(view)
-                            refreshStrip()
+                            tryAttachStrip(ims, view)
+                            scheduleStripRefresh()
+                        }
+                    }
+                }
+            )
+            XposedBridge.hookMethod(
+                InputMethodService::class.java.getDeclaredMethod("onWindowShown"),
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val ims = param.thisObject as? InputMethodService ?: return
+                        imsRef = WeakReference(ims)
+                        runCatching {
+                            tryAttachStrip(ims, lastInputViewRef?.get())
+                            pollSystemClipboard()
+                            stripBar?.refreshThemeAndBounds()
+                            scheduleStripRefresh()
                         }
                     }
                 }
@@ -103,9 +125,10 @@ class EngineHook : IXposedHookLoadPackage {
                         val ims = param.thisObject as? InputMethodService ?: return
                         imsRef = WeakReference(ims)
                         runCatching {
+                            tryAttachStrip(ims, lastInputViewRef?.get())
                             pollSystemClipboard()
                             stripBar?.refreshThemeAndBounds()
-                            refreshStrip()
+                            scheduleStripRefresh()
                         }
                     }
                 }
@@ -118,13 +141,21 @@ class EngineHook : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         runCatching {
                             lastCommittedWord = ""
-                            predictor?.flush()
-                            stripBar?.update(clipboardTracker.current(System.currentTimeMillis()), emptyList())
+                            predictor?.flushAsync()
+                            scheduleStripRefresh()
                         }
                     }
                 }
             )
         }.onFailure { log("ui_hook_error:" + it.javaClass.simpleName) }
+    }
+
+    private fun tryAttachStrip(ims: InputMethodService?, fallbackView: View?): Boolean {
+        val bar = ensureStripBar()
+        val decor = runCatching { ims?.window?.window?.decorView }.getOrNull()
+        if (decor != null && bar.attach(decor)) return true
+        if (fallbackView != null && bar.attach(fallbackView)) return true
+        return false
     }
 
     private fun ensureStripBar(): SuggestionStripBar {
@@ -142,7 +173,7 @@ class EngineHook : IXposedHookLoadPackage {
         runCatching {
             cm.addPrimaryClipChangedListener {
                 pollSystemClipboard()
-                mainHandler?.post { refreshStrip() }
+                scheduleStripRefresh()
             }
         }
         pollSystemClipboard()
@@ -182,13 +213,13 @@ class EngineHook : IXposedHookLoadPackage {
         }
         clipsPasted++
         lastCommittedWord = ""
-        refreshStrip()
+        scheduleStripRefresh()
     }
 
     private fun handleClipboardDismiss() {
         if (clipboardTracker.dismiss()) {
             mainHandler?.removeCallbacks(clipExpiryRunnable)
-            refreshStrip()
+            scheduleStripRefresh()
         }
     }
 
@@ -201,16 +232,22 @@ class EngineHook : IXposedHookLoadPackage {
             suggestionsAccepted++
             if (prev.isNotEmpty()) predictor?.recordPair(prev, item.text)
             lastCommittedWord = item.text
-            refreshStrip()
+            scheduleStripRefresh()
         }
     }
 
-    private fun refreshStrip() {
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler?.post { refreshStrip() }
-            return
+    private fun scheduleStripRefresh() {
+        val handler = mainHandler ?: return
+        if (stripRefreshPending) return
+        stripRefreshPending = true
+        handler.post(stripRefreshRunnable)
+    }
+
+    private fun refreshStripNow() {
+        val bar = ensureStripBar()
+        if (bar.needsAttach()) {
+            runCatching { tryAttachStrip(imsRef?.get(), lastInputViewRef?.get()) }
         }
-        val bar = stripBar ?: return
         val now = System.currentTimeMillis()
         val clip = clipboardTracker.current(now)
         val active = session
@@ -224,6 +261,15 @@ class EngineHook : IXposedHookLoadPackage {
             emptyList()
         }
         runCatching { bar.update(clip, suggestions) }
+    }
+
+    private fun prewarmNativeIndex() {
+        Thread({
+            runCatching { com.ez.gboardw.engine.NativeEngine.suggest("a", 1) }
+        }, "GboardWIndexWarm").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }.start()
     }
 
     private fun resolveBaseSha(): String {
@@ -294,7 +340,8 @@ class EngineHook : IXposedHookLoadPackage {
                         .put("avg_dispatch_us", avgDispatchUs)
                         .put("max_dispatch_us", maxDispatchUs)
                         .put("suggestions_accepted", suggestionsAccepted)
-                        .put("clips_pasted", clipsPasted).toString()
+                        .put("clips_pasted", clipsPasted)
+                        .put("strip_state", stripBar?.debugState() ?: "uninitialized").toString()
                 }
             }
         }, IntentFilter().apply { addAction(DIAGNOSTIC); addAction(CONFIGURE) }, Manifest.permission.DUMP,
@@ -323,6 +370,7 @@ class EngineHook : IXposedHookLoadPackage {
                     resolution = "native_unavailable:" + error.javaClass.simpleName
                     return
                 }
+                prewarmNativeIndex()
                 install(access, synchronous = true)
                 attachInstallMs = (System.nanoTime() - attachStartNs) / 1_000_000L
                 return
@@ -344,6 +392,7 @@ class EngineHook : IXposedHookLoadPackage {
                         resolution = "native_unavailable:" + error.javaClass.simpleName
                         return@Thread
                     }
+                    prewarmNativeIndex()
                     mainHandler?.post {
                         install(access, synchronous = false)
                         attachInstallMs = (System.nanoTime() - attachStartNs) / 1_000_000L
@@ -381,7 +430,7 @@ class EngineHook : IXposedHookLoadPackage {
                                 ime = param.thisObject,
                                 manager = requireNotNull(managerField.get(param.thisObject)),
                                 access = access,
-                                onStateChange = { refreshStrip() },
+                                onStateChange = { scheduleStripRefresh() },
                                 onWordCommitted = { prev, word ->
                                     lastCommittedWord = word
                                     predictor?.recordPair(prev, word)
@@ -390,7 +439,7 @@ class EngineHook : IXposedHookLoadPackage {
                                 GuardedHost(AndroidEditor(param.thisObject, callback, access))
                             }
                         }
-                        refreshStrip()
+                        scheduleStripRefresh()
                     }.onFailure { failSession(it) }
                 }
             })
@@ -455,7 +504,8 @@ class EngineHook : IXposedHookLoadPackage {
         finally {
             current.abandon()
             lastCommittedWord = ""
-            refreshStrip()
+            predictor?.flushAsync()
+            scheduleStripRefresh()
         }
     }
 
