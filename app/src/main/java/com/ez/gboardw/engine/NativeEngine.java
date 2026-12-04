@@ -52,6 +52,16 @@ public final class NativeEngine {
         return new Edit(packed.charAt(0), packed.substring(1));
     }
 
+    public static synchronized String[] suggest(String currentWord, int maxResults) {
+        if (currentWord == null || currentWord.isEmpty() || maxResults <= 0) return new String[0];
+        String nfc = Normalizer.isNormalized(currentWord, Normalizer.Form.NFC)
+            ? currentWord : Normalizer.normalize(currentWord, Normalizer.Form.NFC);
+        if (nfc.length() >= 32) return new String[0];
+        String joined = suggestNative(nfc, maxResults);
+        if (joined == null || joined.isEmpty()) return new String[0];
+        return joined.split("\n");
+    }
+
     private static void requireOwner(long owner) {
         if (owner != generation) throw new IllegalStateException("Retired engine session");
     }
@@ -60,4 +70,5 @@ public final class NativeEngine {
     private static native void resetNative();
     private static native boolean importWordNative(String nfcWord);
     private static native String pressNative(char key);
+    private static native String suggestNative(String currentWord, int maxResults);
 }

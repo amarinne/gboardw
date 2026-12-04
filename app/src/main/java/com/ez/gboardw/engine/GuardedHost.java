@@ -25,10 +25,12 @@ public final class GuardedHost implements WordComposer.Host {
     private int eventDepth;
     private Snapshot cachedSnapshot;
     private boolean hasCachedSnapshot;
+    private String lastBeforeText = "";
     private int readCount, writeCount, beginCount, adoptionCount;
     private long readNanos;
 
     public GuardedHost(Editor editor) { this.editor = editor; }
+    public String lastBefore() { return lastBeforeText; }
     public int reads() { return readCount; }
     public int writes() { return writeCount; }
     public int begins() { return beginCount; }
@@ -46,6 +48,7 @@ public final class GuardedHost implements WordComposer.Host {
         Snapshot s = editor.read();
         readNanos += System.nanoTime() - startNs;
         readCount++;
+        if (s != null && s.before() != null) lastBeforeText = s.before();
         if (eventDepth > 0) {
             cachedSnapshot = s;
             hasCachedSnapshot = true;

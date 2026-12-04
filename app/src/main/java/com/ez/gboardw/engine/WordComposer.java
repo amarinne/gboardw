@@ -40,6 +40,53 @@ public final class WordComposer {
     public boolean hasHistory() {
         return !retired && NativeEngine.owns(owner) && (!committed.isEmpty() || !pending.isEmpty());
     }
+    public boolean isMidWord() { return !retired && !midSuffix.isEmpty(); }
+    public boolean isLiteralMode() { return !retired && literalMode; }
+    /** Current incomplete/editable word at the caret, or empty when at a boundary. */
+    public String activeWord() {
+        if (retired || !NativeEngine.owns(owner) || literalMode || bypassToken) return "";
+        if (!midSuffix.isEmpty()) return committed;
+        if (!pending.isEmpty()) return pending;
+        if (imported && !committed.isEmpty()) {
+            int split = trailingWordStart(committed);
+            return split < committed.length() ? committed.substring(split) : "";
+        }
+        return "";
+    }
+    /** Replaces the active word with a user-tapped suggestion (never called automatically on Space). */
+    public boolean acceptSuggestion(String replacement, boolean appendSpace) {
+        if (!isCurrent() || replacement == null || replacement.isEmpty()) return false;
+        host.beginEvent();
+        try {
+            String owned = ownedText();
+            if (!owned.isEmpty() && !host.contextMatches(owned)) {
+                clear();
+                owned = "";
+            }
+            if (!midSuffix.isEmpty()) {
+                Result r = apply(replacement, "");
+                if (r == Result.APPLIED) clear();
+                return r == Result.APPLIED;
+            }
+            if (owned.isEmpty()) {
+                WordOffer offer = host.offerSurroundingWord();
+                if (offer != null && offer.suffix().isEmpty() && offer.adopt()) {
+                    committed = owned = offer.text();
+                }
+            }
+            int split = trailingWordStart(owned);
+            String prefix = owned.substring(0, split);
+            String nextCommitted = appendSpace ? prefix + replacement + " " : prefix + replacement;
+            Result r = apply(nextCommitted, "");
+            if (r != Result.APPLIED) return false;
+            imported = false;
+            NativeEngine.reset(owner);
+            if (committed.length() > SLIDE_THRESHOLD) trimBoundaryHistory();
+            return true;
+        } finally {
+            host.endEvent();
+        }
+    }
     public boolean wantsKey(char key) {
         if (!isCurrent()) return false;
         if (!committed.isEmpty() || !pending.isEmpty() || bypassToken || letter(key)) return true;

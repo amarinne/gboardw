@@ -3,18 +3,22 @@ package com.ez.gboardw.hook
 import android.Manifest
 import android.app.Application
 import android.content.BroadcastReceiver
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.inputmethodservice.InputMethodService
 import android.os.Handler
-import com.ez.gboardw.engine.GuardedHost
 import android.os.Looper
+import android.view.View
 import android.view.inputmethod.EditorInfo
+import com.ez.gboardw.engine.GuardedHost
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.Properties
 import org.json.JSONObject
@@ -35,7 +39,29 @@ class EngineHook : IXposedHookLoadPackage {
     @Volatile private var candidates = 0
     @Volatile private var attempts = 0
     @Volatile private var attachInstallMs = -1L
+    @Volatile private var totalExecutions = 0
+    @Volatile private var totalReads = 0
+    @Volatile private var totalWrites = 0
+    @Volatile private var totalBegins = 0
+    @Volatile private var totalAdoptions = 0
+    @Volatile private var totalSelects = 0
+    @Volatile private var totalRetires = 0
+    @Volatile private var totalExternalClears = 0
+    @Volatile private var totalReadNanos = 0L
+    @Volatile private var totalDispatchNanos = 0L
+    @Volatile private var maxDispatchNanos = 0L
+    @Volatile private var suggestionsAccepted = 0
+    @Volatile private var clipsPasted = 0
     private var directory: File? = null
+    private var appContext: Context? = null
+    private var imsRef: WeakReference<InputMethodService>? = null
+    private var clipboardManager: ClipboardManager? = null
+    private val clipboardTracker = ClipboardTracker()
+    private var predictor: VietnamesePredictor? = null
+    private var mainHandler: Handler? = null
+    private var stripBar: SuggestionStripBar? = null
+    private var lastCommittedWord = ""
+    private val clipExpiryRunnable = Runnable { refreshStrip() }
 
     override fun handleLoadPackage(p: XC_LoadPackage.LoadPackageParam) {
         if (p.packageName != TARGET || p.processName != TARGET) return
@@ -49,6 +75,155 @@ class EngineHook : IXposedHookLoadPackage {
                     }
                 }
             })
+        hookInputMethodServiceUi()
+    }
+
+    private fun hookInputMethodServiceUi() {
+        runCatching {
+            XposedBridge.hookMethod(
+                InputMethodService::class.java.getDeclaredMethod("setInputView", View::class.java),
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val ims = param.thisObject as? InputMethodService ?: return
+                        val view = param.args[0] as? View ?: return
+                        imsRef = WeakReference(ims)
+                        runCatching {
+                            ensureStripBar().attach(view)
+                            refreshStrip()
+                        }
+                    }
+                }
+            )
+            XposedBridge.hookMethod(
+                InputMethodService::class.java.getDeclaredMethod(
+                    "onStartInputView", EditorInfo::class.java, Boolean::class.javaPrimitiveType
+                ),
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val ims = param.thisObject as? InputMethodService ?: return
+                        imsRef = WeakReference(ims)
+                        runCatching {
+                            pollSystemClipboard()
+                            stripBar?.refreshThemeAndBounds()
+                            refreshStrip()
+                        }
+                    }
+                }
+            )
+            XposedBridge.hookMethod(
+                InputMethodService::class.java.getDeclaredMethod(
+                    "onFinishInputView", Boolean::class.javaPrimitiveType
+                ),
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        runCatching {
+                            lastCommittedWord = ""
+                            predictor?.flush()
+                            stripBar?.update(clipboardTracker.current(System.currentTimeMillis()), emptyList())
+                        }
+                    }
+                }
+            )
+        }.onFailure { log("ui_hook_error:" + it.javaClass.simpleName) }
+    }
+
+    private fun ensureStripBar(): SuggestionStripBar {
+        stripBar?.let { return it }
+        return SuggestionStripBar(
+            onSuggestionTap = { item -> handleSuggestionTap(item) },
+            onClipboardPaste = { handleClipboardPaste() },
+            onClipboardDismiss = { handleClipboardDismiss() },
+        ).also { stripBar = it }
+    }
+
+    private fun setupClipboardListener(context: Context) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        clipboardManager = cm
+        runCatching {
+            cm.addPrimaryClipChangedListener {
+                pollSystemClipboard()
+                mainHandler?.post { refreshStrip() }
+            }
+        }
+        pollSystemClipboard()
+    }
+
+    private fun pollSystemClipboard() {
+        val cm = clipboardManager ?: return
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return
+        if (clip.itemCount <= 0) return
+        val desc = clip.description
+        val sensitive = desc.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
+        val ts = desc.timestamp
+        val item = clip.getItemAt(0)
+        val raw = item.text?.toString()
+            ?: appContext?.let { ctx -> runCatching { item.coerceToText(ctx)?.toString() }.getOrNull() }
+            ?: return
+        val now = System.currentTimeMillis()
+        if (clipboardTracker.onClipObserved(raw, sensitive, ts, now)) {
+            scheduleClipExpiry(now)
+        }
+    }
+
+    private fun scheduleClipExpiry(nowMs: Long) {
+        val handler = mainHandler ?: return
+        handler.removeCallbacks(clipExpiryRunnable)
+        val rem = clipboardTracker.remainingMs(nowMs)
+        if (rem > 0L) handler.postDelayed(clipExpiryRunnable, rem + 50L)
+    }
+
+    private fun handleClipboardPaste() {
+        val text = clipboardTracker.consume() ?: return
+        mainHandler?.removeCallbacks(clipExpiryRunnable)
+        runCatching { session?.beforeExternalPaste() }
+        val ic = imsRef?.get()?.currentInputConnection
+        if (ic != null) {
+            runCatching { ic.commitText(text, 1) }
+        }
+        clipsPasted++
+        lastCommittedWord = ""
+        refreshStrip()
+    }
+
+    private fun handleClipboardDismiss() {
+        if (clipboardTracker.dismiss()) {
+            mainHandler?.removeCallbacks(clipExpiryRunnable)
+            refreshStrip()
+        }
+    }
+
+    private fun handleSuggestionTap(item: SuggestionItem) {
+        val active = session ?: return
+        val prev = if (item.isNextWord) lastCommittedWord else active.previousWord()
+        val appendSpace = !active.isMidWord
+        val ok = runCatching { active.acceptSuggestion(item.text, appendSpace) }.getOrDefault(false)
+        if (ok) {
+            suggestionsAccepted++
+            if (prev.isNotEmpty()) predictor?.recordPair(prev, item.text)
+            lastCommittedWord = item.text
+            refreshStrip()
+        }
+    }
+
+    private fun refreshStrip() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler?.post { refreshStrip() }
+            return
+        }
+        val bar = stripBar ?: return
+        val now = System.currentTimeMillis()
+        val clip = clipboardTracker.current(now)
+        val active = session
+        val suggestions = if (active != null && enabled && lastLanguage == "vi" && !active.isLiteralMode && !active.isMidWord) {
+            val word = active.currentWord
+            val prev = active.previousWord().ifEmpty { if (word.isEmpty()) lastCommittedWord else "" }
+            if (word.isNotEmpty() || prev.isNotEmpty()) {
+                predictor?.suggest(word, prev, 6) ?: emptyList()
+            } else emptyList()
+        } else {
+            emptyList()
+        }
+        runCatching { bar.update(clip, suggestions) }
     }
 
     private fun resolveBaseSha(): String {
@@ -61,8 +236,12 @@ class EngineHook : IXposedHookLoadPackage {
     private fun initialize(context: Context, loader: ClassLoader) {
         if (directory != null) return
         val attachStartNs = System.nanoTime()
+        appContext = context
+        mainHandler = Handler(Looper.getMainLooper())
         val dir = File(context.noBackupFilesDir, "gboardw-engine").apply { mkdirs() }
         directory = dir
+        predictor = VietnamesePredictor(File(dir, "user_bigrams.tsv"))
+        setupClipboardListener(context)
         val config = Properties().apply {
             val file = File(dir, "config.properties")
             if (file.isFile && file.length() < 4096) runCatching { file.inputStream().use { load(it) } }
@@ -84,11 +263,14 @@ class EngineHook : IXposedHookLoadPackage {
                     resultData = "Saved; reactivate the field to apply"
                 } else {
                     val active = session
-                    val reads = active?.reads ?: 0
-                    val execs = active?.executions ?: 0
-                    val avgReadUs = if (reads > 0) (active!!.readNanos / reads) / 1000L else 0L
-                    val avgDispatchUs = if (execs > 0) (active!!.dispatchNanos / execs) / 1000L else 0L
-                    val maxDispatchUs = (active?.maxDispatchNanos ?: 0L) / 1000L
+                    val reads = totalReads + (active?.reads ?: 0)
+                    val execs = totalExecutions + (active?.executions ?: 0)
+                    val readNs = totalReadNanos + (active?.readNanos ?: 0L)
+                    val dispNs = totalDispatchNanos + (active?.dispatchNanos ?: 0L)
+                    val maxDispNs = maxOf(maxDispatchNanos, active?.maxDispatchNanos ?: 0L)
+                    val avgReadUs = if (reads > 0) (readNs / reads) / 1000L else 0L
+                    val avgDispatchUs = if (execs > 0) (dispNs / execs) / 1000L else 0L
+                    val maxDispatchUs = maxDispNs / 1000L
                     resultData = JSONObject().put("resolution", resolution).put("generation", generation)
                         .put("module_version", BuildConfig.VERSION_NAME).put("build_id", BuildConfig.BUILD_ID)
                         .put("base_sha256", resolveBaseSha()).put("scans", scanCount).put("bridges", bridgeCount)
@@ -102,19 +284,21 @@ class EngineHook : IXposedHookLoadPackage {
                         .put("executions", execs)
                         .put("attach_install_ms", attachInstallMs)
                         .put("reads", reads)
-                        .put("writes", active?.writes ?: 0)
-                        .put("begins", active?.begins ?: 0)
-                        .put("adoptions", active?.adoptions ?: 0)
-                        .put("selects", active?.selects ?: 0)
-                        .put("retires", active?.retires ?: 0)
-                        .put("external_clears", active?.externalClears ?: 0)
+                        .put("writes", totalWrites + (active?.writes ?: 0))
+                        .put("begins", totalBegins + (active?.begins ?: 0))
+                        .put("adoptions", totalAdoptions + (active?.adoptions ?: 0))
+                        .put("selects", totalSelects + (active?.selects ?: 0))
+                        .put("retires", totalRetires + (active?.retires ?: 0))
+                        .put("external_clears", totalExternalClears + (active?.externalClears ?: 0))
                         .put("avg_read_us", avgReadUs)
                         .put("avg_dispatch_us", avgDispatchUs)
-                        .put("max_dispatch_us", maxDispatchUs).toString()
+                        .put("max_dispatch_us", maxDispatchUs)
+                        .put("suggestions_accepted", suggestionsAccepted)
+                        .put("clips_pasted", clipsPasted).toString()
                 }
             }
         }, IntentFilter().apply { addAction(DIAGNOSTIC); addAction(CONFIGURE) }, Manifest.permission.DUMP,
-            Handler(Looper.getMainLooper()), Context.RECEIVER_EXPORTED)
+            mainHandler, Context.RECEIVER_EXPORTED)
 
         val info = context.packageManager.getPackageInfo(TARGET, 0)
         val appInfo = info.applicationInfo!!
@@ -160,7 +344,7 @@ class EngineHook : IXposedHookLoadPackage {
                         resolution = "native_unavailable:" + error.javaClass.simpleName
                         return@Thread
                     }
-                    Handler(Looper.getMainLooper()).post {
+                    mainHandler?.post {
                         install(access, synchronous = false)
                         attachInstallMs = (System.nanoTime() - attachStartNs) / 1_000_000L
                     }
@@ -190,12 +374,23 @@ class EngineHook : IXposedHookLoadPackage {
                         val imeId = HostProfile.imeId(requireNotNull(definition))
                         lastLanguage = lang
                         lastIme = imeId
+                        lastCommittedWord = ""
                         val editor = param.args[0] as EditorInfo
                         if (enabled && lang == "vi" && imeId == configuredIme && InputPolicy.supportsField(editor.inputType)) {
-                            session = ComposerSession(param.thisObject, requireNotNull(managerField.get(param.thisObject)), access) { callback ->
+                            session = ComposerSession(
+                                ime = param.thisObject,
+                                manager = requireNotNull(managerField.get(param.thisObject)),
+                                access = access,
+                                onStateChange = { refreshStrip() },
+                                onWordCommitted = { prev, word ->
+                                    lastCommittedWord = word
+                                    predictor?.recordPair(prev, word)
+                                },
+                            ) { callback ->
                                 GuardedHost(AndroidEditor(param.thisObject, callback, access))
                             }
                         }
+                        refreshStrip()
                     }.onFailure { failSession(it) }
                 }
             })
@@ -234,7 +429,7 @@ class EngineHook : IXposedHookLoadPackage {
                 }
             })
             resolution = if (synchronous) "installed" else "installed_reactivate_field"
-            log("hooks installed (${resolution}); configured=$enabled")
+            log("hooks installed ($resolution); configured=$enabled")
         } catch (error: Throwable) {
             hooks.forEach { runCatching { it.unhook() } }
             resolution = "installation_rejected:" + error.javaClass.simpleName
@@ -245,8 +440,23 @@ class EngineHook : IXposedHookLoadPackage {
     private fun endSession(finish: Boolean) {
         val current = session ?: return
         session = null
+        totalExecutions += current.executions
+        totalReads += current.reads
+        totalWrites += current.writes
+        totalBegins += current.begins
+        totalAdoptions += current.adoptions
+        totalSelects += current.selects
+        totalRetires += current.retires
+        totalExternalClears += current.externalClears
+        totalReadNanos += current.readNanos
+        totalDispatchNanos += current.dispatchNanos
+        if (current.maxDispatchNanos > maxDispatchNanos) maxDispatchNanos = current.maxDispatchNanos
         try { if (finish) current.finish() }
-        finally { current.abandon() }
+        finally {
+            current.abandon()
+            lastCommittedWord = ""
+            refreshStrip()
+        }
     }
 
     private fun failSession(error: Throwable) {
