@@ -10,7 +10,9 @@ for abi in arm64-v8a x86_64; do
     case "$abi" in arm64-v8a) triple=aarch64-linux-android;; x86_64) triple=x86_64-linux-android;; esac
     mkdir -p "$output_dir/$abi"
     "$ndk_dir/toolchains/llvm/prebuilt/linux-x86_64/bin/${triple}31-clang++" \
-        -std=c++17 -O2 -shared -fPIC -static-libstdc++ -fvisibility=hidden \
+        -std=c++17 -O2 -ffunction-sections -fdata-sections -shared -fPIC -static-libstdc++ \
+        -fvisibility=hidden -fvisibility-inlines-hidden \
+        -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,--version-script="$native_dir/exports.map" -Wl,-s \
         -I "$engine_dir" -I "$engine_dir/platforms" "$native_dir/engine_jni.cpp" \
         "${engine_sources[@]}" -o "$output_dir/$abi/libvikey.so"
 done

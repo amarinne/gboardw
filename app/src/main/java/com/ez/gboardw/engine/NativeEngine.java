@@ -32,7 +32,8 @@ public final class NativeEngine {
             resetNative();
             return false;
         }
-        String nfc = Normalizer.normalize(word, Normalizer.Form.NFC);
+        String nfc = Normalizer.isNormalized(word, Normalizer.Form.NFC)
+            ? word : Normalizer.normalize(word, Normalizer.Form.NFC);
         if (nfc.length() >= 32) {
             resetNative();
             return false;

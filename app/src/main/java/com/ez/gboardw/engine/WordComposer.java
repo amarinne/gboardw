@@ -20,30 +20,45 @@ public final class WordComposer {
         boolean splitGrapheme();
         boolean contextMatches(String owned);
         boolean atWordBoundary();
+        default void beginEvent() {}
+        default void endEvent() {}
+        default void trimPrefix(int count, String trimmed) {}
     }
     public static final int MAX_TEXT = 512;
     private static final int MAX_KEYS = 1024;
+    private static final int SLIDE_THRESHOLD = 64;
     private final Host host;
     private final long owner;
-    private String committed = "", pending = "";
+    private String committed = "", pending = "", midSuffix = "";
     private int keyCount;
     private boolean retired, bypassToken, imported;
     private boolean contextEligible = true;
     private boolean literalMode, literalContinued;
 
     public WordComposer(Host host) { this.host = host; owner = NativeEngine.claim(); }
-    public boolean isRetired() { return !isCurrent(); }
-    public boolean hasPending() { return isCurrent() && !pending.isEmpty(); }
-    public boolean hasHistory() { return isCurrent() && !(committed + pending).isEmpty(); }
+    public boolean hasPending() { return !retired && NativeEngine.owns(owner) && !pending.isEmpty(); }
+    public boolean hasHistory() {
+        return !retired && NativeEngine.owns(owner) && (!committed.isEmpty() || !pending.isEmpty());
+    }
     public boolean wantsKey(char key) {
-        return isCurrent() && (hasHistory() || bypassToken || letter(key)
-            || key == '\b' && (!contextEligible || host.offerSurroundingWord() != null));
+        if (!isCurrent()) return false;
+        if (!committed.isEmpty() || !pending.isEmpty() || bypassToken || letter(key)) return true;
+        return key == '\b' && (!contextEligible || host.offerSurroundingWord() != null);
     }
     public void abandon() { if (isCurrent()) clear(); retired = true; }
 
     /** False hands the unchanged event to Gboard. A partial write consumes it and retires. */
     public boolean type(char key) {
         if (!isCurrent()) return false;
+        host.beginEvent();
+        try {
+            return typeInEvent(key, false);
+        } finally {
+            host.endEvent();
+        }
+    }
+
+    private boolean typeInEvent(char key, boolean retried) {
         if (!(key >= ' ' && key <= '~') && key != '\b') return finishWord() == Result.FAILED;
         if (bypassToken) {
             if (host.atWordBoundary()) clear();
@@ -52,7 +67,28 @@ public final class WordComposer {
                 return false;
             }
         }
-        String owned = committed + pending;
+        String owned = ownedText();
+        // Verify ownership before evaluating first-key policies or mode flags so a silent
+        // caret move cannot skip digit/split-grapheme/literal guards.
+        if (!owned.isEmpty() && !host.contextMatches(owned)) {
+            boolean wasLiteral = literalMode;
+            clear();
+            owned = "";
+            if (wasLiteral) return false;
+        }
+        // Persistent mid-word editing: stay anchored across consecutive keys left of the suffix.
+        if (!midSuffix.isEmpty()) {
+            if (key != '\b' && !isWordKey(key)) {
+                clear();
+                return false;
+            }
+            if (owned.length() >= MAX_TEXT || keyCount >= MAX_KEYS) {
+                clear();
+                bypassToken = true;
+                return false;
+            }
+            return typeMidWord(key, owned, midSuffix);
+        }
         // Identifier/URL/email tokens stay literal until whitespace.
         if (literalMode) {
             if (key == '\b') {
@@ -99,16 +135,19 @@ public final class WordComposer {
         if (key == ' ' && owned.endsWith(" ")) return finishWord() == Result.FAILED;
         // A caret inside a grapheme is unsupported: stock owns every key there.
         if (owned.isEmpty() && host.splitGrapheme()) return false;
-        if (!owned.isEmpty() && !host.contextMatches(owned)) {
-            clear();
-            owned = "";
-        }
         if (contextEligible && owned.isEmpty() && (letter(key) || key == '\b')) {
             WordOffer offer = host.offerSurroundingWord();
             if (offer != null && offer.adopt()) {
                 committed = owned = offer.text();
                 String suffix = offer.suffix();
                 if (suffix != null && !suffix.isEmpty()) {
+                    if (owned.length() >= MAX_TEXT) {
+                        clear();
+                        bypassToken = isWordKey(key) || key == '\b';
+                        return false;
+                    }
+                    imported = true;
+                    midSuffix = suffix;
                     return typeMidWord(key, owned, suffix);
                 }
                 imported = NativeEngine.importWord(owner, owned);
@@ -116,10 +155,10 @@ public final class WordComposer {
         }
         if (owned.isEmpty() && !letter(key)) { contextEligible = true; return false; }
         if (owned.length() >= MAX_TEXT || keyCount >= MAX_KEYS) {
-            boolean inWord = imported || !pending.isEmpty();
+            boolean inWord = imported || !pending.isEmpty() || trailingWordStart(owned) < owned.length();
             if (finishWord() == Result.FAILED) return true;
             bypassToken = inWord && (isWordKey(key) || key == '\b');
-            return !inWord && letter(key) && type(key);
+            return !inWord && !retried && letter(key) && typeInEvent(key, true);
         }
         // Backspace always deletes exactly one visible grapheme (no mark peeling) and
         // re-imports the remaining visible word directly so raw history can never drift.
@@ -132,7 +171,7 @@ public final class WordComposer {
             else imported = NativeEngine.importWord(owner, pending);
             return true;
         }
-        String base = imported ? Normalizer.normalize(owned, Normalizer.Form.NFC) : owned;
+        String base = imported ? nfc(owned) : owned;
         NativeEngine.Edit edit = NativeEngine.press(owner, key);
         if (edit.deleteCount() > base.length()) { preserveWord(); return false; }
         String next = base.substring(0, base.length() - edit.deleteCount()) + edit.text();
@@ -142,6 +181,7 @@ public final class WordComposer {
         if (result != Result.APPLIED) return result == Result.FAILED;
         if (next.isEmpty()) clear();
         else if (boundary && imported) clear();
+        else if (boundary && committed.length() > SLIDE_THRESHOLD) trimBoundaryHistory();
         return true;
     }
 
@@ -154,8 +194,8 @@ public final class WordComposer {
         if (key == '\b') {
             nextBefore = RenderedWord.withoutLast(before);
         } else if (isTelexEditKey(key)) {
-            String beforeNfc = Normalizer.normalize(before, Normalizer.Form.NFC);
-            String suffixNfc = Normalizer.normalize(suffix, Normalizer.Form.NFC);
+            String beforeNfc = nfc(before);
+            String suffixNfc = nfc(suffix);
             String fullNfc = beforeNfc + suffixNfc;
             String edited = null;
             if (NativeEngine.importWord(owner, fullNfc)) {
@@ -180,8 +220,34 @@ public final class WordComposer {
             nextBefore = before + key;
         }
         Result result = apply(nextBefore, "");
-        if (result == Result.APPLIED) clear();
+        if (result == Result.APPLIED && nextBefore.isEmpty()) clear();
         return result == Result.APPLIED || result == Result.FAILED;
+    }
+
+    private void trimBoundaryHistory() {
+        int wordEnd = committed.length();
+        while (wordEnd > 0) {
+            int c = committed.codePointBefore(wordEnd);
+            if (wordCharacter(c)) break;
+            wordEnd -= Character.charCount(c);
+        }
+        int trimLen = trailingWordStart(committed, wordEnd);
+        if (trimLen <= 0) return;
+        String trimmed = committed.substring(0, trimLen);
+        committed = committed.substring(trimLen);
+        keyCount = committed.length();
+        host.trimPrefix(trimLen, trimmed);
+    }
+
+    private String ownedText() {
+        if (pending.isEmpty()) return committed;
+        if (committed.isEmpty()) return pending;
+        return committed + pending;
+    }
+
+    private static String nfc(String value) {
+        return Normalizer.isNormalized(value, Normalizer.Form.NFC)
+            ? value : Normalizer.normalize(value, Normalizer.Form.NFC);
     }
 
     private static boolean isTelexEditKey(char key) {
@@ -197,7 +263,7 @@ public final class WordComposer {
     public Result finishWord() {
         if (!isCurrent()) return Result.REJECTED;
         Result result = Result.APPLIED;
-        String owned = committed + pending;
+        String owned = ownedText();
         if (!owned.isEmpty() && !imported && !literalMode) {
             String next = owned;
             NativeEngine.Edit edit = NativeEngine.press(owner, '\n');
@@ -218,7 +284,7 @@ public final class WordComposer {
     public void close() { preserveWord(); retired = true; }
 
     private void clear() {
-        committed = pending = ""; keyCount = 0; bypassToken = imported = false;
+        committed = pending = midSuffix = ""; keyCount = 0; bypassToken = imported = false;
         literalMode = literalContinued = false;
         contextEligible = true;
         host.forget(); NativeEngine.reset(owner);
@@ -246,13 +312,19 @@ public final class WordComposer {
             if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9')) return false;
         }
         if (token.charAt(marker) != ':') return true;
-        String rest = token.substring(marker + 1);
-        return rest.length() <= 2 && rest.chars().allMatch(c -> c == '/');
+        int after = marker + 1;
+        int rem = token.length() - after;
+        if (rem == 0) return true;
+        if (token.charAt(after) != '/') return false;
+        return rem == 1 || token.charAt(after + 1) == '/';
     }
     private static boolean letter(char key) { return key >= 'a' && key <= 'z' || key >= 'A' && key <= 'Z'; }
     public static boolean isWordKey(char key) { return letter(key) || key >= '0' && key <= '9' || key == '_'; }
     private Result apply(String nextCommitted, String nextPending) {
-        Result result = host.apply(committed + pending, nextCommitted + nextPending);
+        String owned = ownedText();
+        String next = nextPending.isEmpty() ? nextCommitted
+            : (nextCommitted.isEmpty() ? nextPending : nextCommitted + nextPending);
+        Result result = host.apply(owned, next);
         if (result == Result.APPLIED) {
             committed = nextCommitted; pending = nextPending; keyCount++;
         } else {
@@ -261,7 +333,10 @@ public final class WordComposer {
         return result;
     }
     private static int trailingWordStart(String text) {
-        int from = text.length();
+        return trailingWordStart(text, text.length());
+    }
+    private static int trailingWordStart(String text, int end) {
+        int from = end;
         while (from > 0) {
             int c = text.codePointBefore(from);
             if (!wordCharacter(c)) break;
@@ -275,7 +350,7 @@ public final class WordComposer {
             || type == Character.NON_SPACING_MARK || type == Character.COMBINING_SPACING_MARK;
     }
     private boolean isCurrent() {
-        if (!NativeEngine.owns(owner)) { retired = true; committed = pending = ""; host.forget(); }
+        if (!NativeEngine.owns(owner)) { retired = true; committed = pending = midSuffix = ""; host.forget(); }
         return !retired;
     }
 }

@@ -9,7 +9,7 @@ import org.luckypray.dexkit.DexKitCacheBridge
 import org.luckypray.dexkit.query.matchers.MethodMatcher
 
 internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.RecyclableBridge, private val loader: ClassLoader) {
-    companion object { const val REVISION = "semantic5" }
+    companion object { const val REVISION = "semantic6" }
 
     private val start = System.nanoTime()
     private var queries = 0
@@ -96,11 +96,6 @@ internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.Recyclabl
         val editor = put("editor", unique("editor", reads(composeImpl).filter {
             it.declaringClass.isAssignableFrom(latin) && it.type.isInterface
         }))
-        // The begin callback ends the host span before resetting the Latin composer manager.
-        put("finishComposing", unique("finishComposing", editor.type.methods.filter {
-            it.returnType == void && it.parameterCount == 0 && query("finish-reference-${it.name}",
-                MethodMatcher.create(beginImpl).addInvoke(descriptor(editor.type) + "->" + it.name + "()V")).size == 1
-        }))
         val replaceParams = arrayOf(Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!,
             CharSequence::class.java, bool, bool)
         val replace = unique("replaceText", editor.type.methods.filter {
@@ -118,18 +113,6 @@ internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.Recyclabl
             })
         put("replaceText", replace)
         val int = Int::class.javaPrimitiveType!!
-        val wrapperRegion = one("wrapper_region", MethodMatcher.create()
-            .usingEqStrings("InputConnectionWrapper.setComposingRegion").returnType(bool).paramTypes(int, int))
-        val regionContract = unique("region_contract", wrapperRegion.declaringClass.interfaces.flatMap { it.methods.toList() }
-            .filter { it.name == wrapperRegion.name && it.returnType == bool && it.parameterTypes.contentEquals(arrayOf(int,int)) })
-        val regionParams = arrayOf(int, int, CharSequence::class.java)
-        val regionImpl = unique("region_implementation", query("region_implementation", MethodMatcher.create()
-            .returnType(void).paramTypes(*regionParams).addInvoke(descriptor(regionContract))).filter {
-                editor.type.isAssignableFrom(it.declaringClass)
-            })
-        put("composingRegion", unique("composingRegion", editor.type.methods.filter {
-            it.name == regionImpl.name && it.returnType == void && it.parameterTypes.contentEquals(regionParams)
-        }))
         val wrapperSurrounding = one("wrapper_surrounding", MethodMatcher.create()
             .usingEqStrings("InputConnectionWrapper.getSurroundingText").paramTypes(int, int, int))
         val snapshot = wrapperSurrounding.returnType

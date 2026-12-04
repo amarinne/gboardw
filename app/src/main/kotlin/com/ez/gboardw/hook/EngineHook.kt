@@ -20,19 +20,21 @@ import java.util.Properties
 import org.json.JSONObject
 
 class EngineHook : IXposedHookLoadPackage {
-    private var session: ComposerSession? = null
-    private var enabled = false
-    private var configuredIme = ""
-    private var lastIme = ""
-    private var lastLanguage = ""
+    @Volatile private var session: ComposerSession? = null
+    @Volatile private var enabled = false
+    @Volatile private var configuredIme = ""
+    @Volatile private var lastIme = ""
+    @Volatile private var lastLanguage = ""
     @Volatile private var resolution = "starting"
     @Volatile private var generation = ""
+    @Volatile private var baseApkFile: File? = null
     @Volatile private var baseSha = ""
     @Volatile private var scanCount = 0
     @Volatile private var bridgeCount = 0
     @Volatile private var reason = ""
     @Volatile private var candidates = 0
     @Volatile private var attempts = 0
+    @Volatile private var attachInstallMs = -1L
     private var directory: File? = null
 
     override fun handleLoadPackage(p: XC_LoadPackage.LoadPackageParam) {
@@ -49,8 +51,16 @@ class EngineHook : IXposedHookLoadPackage {
             })
     }
 
+    private fun resolveBaseSha(): String {
+        val cached = baseSha
+        if (cached.isNotEmpty()) return cached
+        val file = baseApkFile ?: return ""
+        return runCatching { fileSha256(file) }.getOrDefault("").also { if (it.isNotEmpty()) baseSha = it }
+    }
+
     private fun initialize(context: Context, loader: ClassLoader) {
         if (directory != null) return
+        val attachStartNs = System.nanoTime()
         val dir = File(context.noBackupFilesDir, "gboardw-engine").apply { mkdirs() }
         directory = dir
         val config = Properties().apply {
@@ -73,46 +83,87 @@ class EngineHook : IXposedHookLoadPackage {
                     atomicProperties(File(dir, "config.properties"), next)
                     resultData = "Saved; reactivate the field to apply"
                 } else {
+                    val active = session
+                    val reads = active?.reads ?: 0
+                    val execs = active?.executions ?: 0
+                    val avgReadUs = if (reads > 0) (active!!.readNanos / reads) / 1000L else 0L
+                    val avgDispatchUs = if (execs > 0) (active!!.dispatchNanos / execs) / 1000L else 0L
+                    val maxDispatchUs = (active?.maxDispatchNanos ?: 0L) / 1000L
                     resultData = JSONObject().put("resolution", resolution).put("generation", generation)
                         .put("module_version", BuildConfig.VERSION_NAME).put("build_id", BuildConfig.BUILD_ID)
-                        .put("base_sha256", baseSha).put("scans", scanCount).put("bridges", bridgeCount)
+                        .put("base_sha256", resolveBaseSha()).put("scans", scanCount).put("bridges", bridgeCount)
                         .put("reason", reason).put("candidates", candidates).put("attempts", attempts)
                         .put("enabled", enabled).put("configured_ime", configuredIme)
                         .put("active_ime", lastIme).put("language", lastLanguage)
-                        .put("preedit_active", session?.preeditActive ?: false)
-                        .put("history_retained", session?.historyRetained ?: false)
-                        .put("editor_status", session?.editorStatus ?: "idle")
-                        .put("session_failure", session?.failureReason ?: "")
-                        .put("executions", session?.executions ?: 0).toString()
+                        .put("preedit_active", active?.preeditActive ?: false)
+                        .put("history_retained", active?.historyRetained ?: false)
+                        .put("editor_status", active?.editorStatus ?: "idle")
+                        .put("session_failure", active?.failureReason ?: "")
+                        .put("executions", execs)
+                        .put("attach_install_ms", attachInstallMs)
+                        .put("reads", reads)
+                        .put("writes", active?.writes ?: 0)
+                        .put("begins", active?.begins ?: 0)
+                        .put("adoptions", active?.adoptions ?: 0)
+                        .put("selects", active?.selects ?: 0)
+                        .put("retires", active?.retires ?: 0)
+                        .put("external_clears", active?.externalClears ?: 0)
+                        .put("avg_read_us", avgReadUs)
+                        .put("avg_dispatch_us", avgDispatchUs)
+                        .put("max_dispatch_us", maxDispatchUs).toString()
                 }
             }
         }, IntentFilter().apply { addAction(DIAGNOSTIC); addAction(CONFIGURE) }, Manifest.permission.DUMP,
             Handler(Looper.getMainLooper()), Context.RECEIVER_EXPORTED)
 
+        val info = context.packageManager.getPackageInfo(TARGET, 0)
+        val appInfo = info.applicationInfo!!
+        val artifacts = (listOf(appInfo.sourceDir) +
+            (appInfo.splitSourceDirs?.toList() ?: emptyList())).map(::File)
+        baseApkFile = artifacts.first()
+        val artifactStats = artifacts.joinToString("\n") { "${it.path}:${it.length()}:${it.lastModified()}" }
+        val gen = sha256(("cache${ResolutionCache.FORMAT}/${SemanticDiscovery.REVISION}/$TARGET/" +
+            "${info.longVersionCode}/${info.lastUpdateTime}/${HostProfile.rolesHash}/$artifactStats").toByteArray())
+        generation = gen
+        val cache = ResolutionCache(File(dir, "resolution.properties"))
+
+        // Warm-cache fast path: validate and install hooks synchronously during attach so
+        // the very first focused field gets Telex without needing field reactivation.
+        val cached = cache.read()?.takeIf { it.generation == gen && it.status == Status.resolved }
+        if (cached != null) {
+            val access = runCatching { HostProfile.preflight(cached.descriptors, loader) }.getOrNull()
+            if (access != null) {
+                reason = cached.reason; candidates = cached.candidates; attempts = cached.attempts
+                try { com.ez.gboardw.engine.NativeEngine.claim() }
+                catch (error: Throwable) {
+                    resolution = "native_unavailable:" + error.javaClass.simpleName
+                    return
+                }
+                install(access, synchronous = true)
+                attachInstallMs = (System.nanoTime() - attachStartNs) / 1_000_000L
+                return
+            }
+        }
+
+        // Cold-cache / Gboard-update path: run DexKit discovery off the main thread.
         Thread({
             try {
-                val info = context.packageManager.getPackageInfo(TARGET, 0)
-                val artifacts = (listOf(info.applicationInfo!!.sourceDir) +
-                    (info.applicationInfo!!.splitSourceDirs?.toList() ?: emptyList())).map(::File)
-                baseSha = fileSha256(artifacts.first())
-                val identity = artifacts.joinToString("\n") { it.path + ":" + fileSha256(it) }
-                generation = sha256(("cache${ResolutionCache.FORMAT}/${SemanticDiscovery.REVISION}/" + TARGET + "/" + info.longVersionCode + "/" +
-                    info.lastUpdateTime + "/" + identity + "/" + BuildConfig.BUILD_ID).toByteArray())
-                val cache = ResolutionCache(File(dir, "resolution.properties"))
-                val record = cache.resolve(generation, System.currentTimeMillis(), {
-                    BridgeRunner.discover(artifacts.first().path, generation, dir, loader)
-                }, { descriptors -> runCatching { HostProfile.preflight(descriptors, loader) }.isSuccess })
+                val (record, access) = cache.resolveMapped(gen, System.currentTimeMillis(), {
+                    BridgeRunner.discoverWithAccess(artifacts.first().path, gen, dir, loader)
+                }, { descriptors -> runCatching { HostProfile.preflight(descriptors, loader) }.getOrNull() })
                 scanCount = BridgeRunner.scans; bridgeCount = BridgeRunner.bridges
                 resolution = record.status.name
                 reason = record.reason; candidates = record.candidates; attempts = record.attempts
-                if (record.status == Status.resolved) {
-                    val access = HostProfile.preflight(record.descriptors, loader)
+                if (record.status == Status.resolved && access != null) {
                     try { com.ez.gboardw.engine.NativeEngine.claim() }
                     catch (error: Throwable) {
                         resolution = "native_unavailable:" + error.javaClass.simpleName
                         return@Thread
                     }
-                    Handler(Looper.getMainLooper()).post { install(access) }
+                    Handler(Looper.getMainLooper()).post {
+                        install(access, synchronous = false)
+                        attachInstallMs = (System.nanoTime() - attachStartNs) / 1_000_000L
+                    }
                 }
             } catch (error: Throwable) {
                 resolution = "query_error:" + error.javaClass.simpleName
@@ -121,8 +172,11 @@ class EngineHook : IXposedHookLoadPackage {
         }, "GboardVikeyDiscovery").start()
     }
 
-    private fun install(access: Access) {
+    private fun install(access: Access, synchronous: Boolean) {
         val hooks = mutableListOf<XC_MethodHook.Unhook>()
+        val localeField = access.field("locale")
+        val definitionField = access.field("definition")
+        val managerField = access.field("manager")
         try {
             hooks += XposedBridge.hookMethod(access.method("activate"), object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
@@ -131,12 +185,14 @@ class EngineHook : IXposedHookLoadPackage {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.hasThrowable()) return
                     runCatching {
-                        lastLanguage = (access.field("locale").get(param.thisObject) as Locale).language
-                        val definition = access.field("definition").get(param.thisObject)
-                        lastIme = HostProfile.imeId(requireNotNull(definition))
+                        val lang = (localeField.get(param.thisObject) as Locale).language
+                        val definition = definitionField.get(param.thisObject)
+                        val imeId = HostProfile.imeId(requireNotNull(definition))
+                        lastLanguage = lang
+                        lastIme = imeId
                         val editor = param.args[0] as EditorInfo
-                        if (enabled && lastLanguage == "vi" && lastIme == configuredIme && InputPolicy.supportsField(editor.inputType)) {
-                            session = ComposerSession(param.thisObject, requireNotNull(access.field("manager").get(param.thisObject)), access) { callback ->
+                        if (enabled && lang == "vi" && imeId == configuredIme && InputPolicy.supportsField(editor.inputType)) {
+                            session = ComposerSession(param.thisObject, requireNotNull(managerField.get(param.thisObject)), access) { callback ->
                                 GuardedHost(AndroidEditor(param.thisObject, callback, access))
                             }
                         }
@@ -177,8 +233,8 @@ class EngineHook : IXposedHookLoadPackage {
                     }.onFailure { failSession(it) }
                 }
             })
-            resolution = "installed_reactivate_field"
-            log("hooks installed; configured=" + enabled)
+            resolution = if (synchronous) "installed" else "installed_reactivate_field"
+            log("hooks installed (${resolution}); configured=$enabled")
         } catch (error: Throwable) {
             hooks.forEach { runCatching { it.unhook() } }
             resolution = "installation_rejected:" + error.javaClass.simpleName

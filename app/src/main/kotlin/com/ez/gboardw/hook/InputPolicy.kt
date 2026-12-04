@@ -6,37 +6,45 @@ internal object InputPolicy {
     private const val SHIFT_META_MASK = 1 or 64 or 128
     private const val CAPS_LOCK_META_MASK = 1048576
 
-    fun isNonInsertingControl(code: Int): Boolean = code in setOf(59, 60, 115)
+    fun isNonInsertingControl(code: Int): Boolean = code == 59 || code == 60 || code == 115
 
     fun supportsField(inputType: Int): Boolean {
         if (inputType and 15 != 1) return false
-        return inputType and 0xff0 !in setOf(0x10, 0x20, 0x80, 0x90, 0xd0, 0xe0)
+        return when (inputType and 0xff0) {
+            0x10, 0x20, 0x80, 0x90, 0xd0, 0xe0 -> false
+            else -> true
+        }
     }
 
     fun key(physical: Boolean, modifiers: Int, actions: List<Pair<Int, Any?>>): Char? {
         if (actions.size != 1) return null
-        val (code, payload) = actions.single()
+        val (code, payload) = actions[0]
+        return key(physical, modifiers, code, payload)
+    }
+
+    fun key(physical: Boolean, modifiers: Int, code: Int, payload: Any?): Char? {
         if (physical) {
             if (modifiers and SHORTCUT_META_MASK != 0) return null
             if (code == 67) return '\b'
             if (code == 66 || code == 61) return null
+            val value = payload as? String
+            if (value != null && value.isNotEmpty()) {
+                if (value.length != 1) return null
+                val c = value[0]
+                return if (c in ' '..'~' || c == '\b') c else null
+            }
             val shifted = (modifiers and SHIFT_META_MASK) != 0
             val caps = (modifiers and CAPS_LOCK_META_MASK) != 0
-            val value = payload as? String
-            if (value != null && value.length == 1) {
-                val c = value[0]
-                if (c in ' '..'~' || c == '\b') return c
-            }
             return mapPhysicalKeyCode(code, shifted, caps)
         }
         if (modifiers and 28672 != 0) return null
         if (code == 67) return '\b'
         if (code == 66 || code == 61) return null
-        if (code <= 0 && code !in setOf(-10043, -60001, -10009, -10027)) return null
+        if (code <= 0 && code != -10043 && code != -60001 && code != -10009 && code != -10027) return null
         val value = payload as? String ?: return null
         if (value.length != 1) return null
         val c = value[0]
-        return c.takeIf { it in ' '..'~' || it == '\b' }
+        return if (c in ' '..'~' || c == '\b') c else null
     }
 
     private fun mapPhysicalKeyCode(code: Int, shifted: Boolean, caps: Boolean): Char? {

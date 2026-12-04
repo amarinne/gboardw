@@ -15,17 +15,22 @@ proc = subprocess.run([
 adapters = [json.loads(line) for line in proc.stdout.splitlines()]
 assert len(adapters) == len(cases), 'Incomplete adapter output'
 
-def native(keys):
-    result = subprocess.run([str(scratch / 'driver')], input='1\t1\t1\t' + keys + '\n',
-                            text=True, capture_output=True, check=True)
-    return json.loads(result.stdout)
+driver_queries = []
+for case in cases:
+    driver_queries.append('1\t1\t1\t' + case['keys'])
+    driver_queries.append('1\t1\t1\t' + case['keys'] + '|')
+driver_proc = subprocess.run([str(scratch / 'driver')],
+                             input='\n'.join(driver_queries) + '\n',
+                             text=True, capture_output=True, check=True)
+driver_lines = [json.loads(line) for line in driver_proc.stdout.splitlines()]
+assert len(driver_lines) == len(driver_queries), 'Incomplete driver output'
 
 rows = []
 committed_boundaries = 0
 context_cases = 0
-for case, adapter in zip(cases, adapters):
-    driver = native(case['keys'])
-    completed = native(case['keys'] + '|')
+for idx, (case, adapter) in enumerate(zip(cases, adapters)):
+    driver = driver_lines[idx * 2]
+    completed = driver_lines[idx * 2 + 1]
     if case['id'] == 'context_reset':
         # The desktop Driver has no surrounding editor to re-adopt after a reset.
         # Pin the requested editor contract instead of claiming desktop parity here.
@@ -65,6 +70,7 @@ output = {'engine_revision': 'a2df74f1c44a7f9c0aafbf8541cf473002780946',
           'committed_boundaries_verified': committed_boundaries,
           'continuous_typing_sequences': len(rows) - context_cases,
           'context_recomposition_sequences': context_cases,
-          'all_continuous_typing_and_finalized_outputs_equal': True, 'results': rows}
+          'policy_exception_sequences': sorted(policy_exceptions),
+          'all_non_exception_sequences_equal': True, 'results': rows}
 (scratch / 'parity-results.json').write_text(json.dumps(output, ensure_ascii=False, indent=2) + '\n')
 print(f"Native parity: {len(rows) - context_cases} continuous sequences; {context_cases} editor-context contract; {output['keystrokes']} keystrokes; {committed_boundaries} committed boundaries")

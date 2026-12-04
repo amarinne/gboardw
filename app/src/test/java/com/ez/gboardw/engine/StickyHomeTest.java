@@ -54,9 +54,7 @@ public final class StickyHomeTest {
 
     private static WordComposer throughCallbacks(Editor editor) throws Exception {
         CallbackHost callback = new CallbackHost(new RenamedCallback(editor),
-                RenamedCallback.class.getMethod("kick"),
-                RenamedCallback.class.getMethod("replace", String.class),
-                RenamedCallback.class.getMethod("insert", String.class));
+                RenamedCallback.class.getMethod("kick"));
         return new WordComposer(new GuardedHost(new GuardedHost.Editor() {
             public GuardedHost.Snapshot read() { return editor.read(); }
             public void replace(int before, String value) { editor.replace(before, value); }

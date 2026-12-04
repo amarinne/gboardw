@@ -21,6 +21,9 @@ class InputPolicyTest {
         assertNull(InputPolicy.key(false,0,listOf(29 to "ab")))
         assertNull(InputPolicy.key(false,0,letter+letter))
         assertNull(InputPolicy.key(false,0,listOf(29 to "🙂")))
+        // Physical events carrying an explicit non-ASCII payload hand back to stock instead of falling back to US keycodes.
+        assertNull(InputPolicy.key(true,0,listOf(33 to "é")))
+        assertNull(InputPolicy.key(true,0,listOf(29 to "ab")))
     }
     @Test fun onlySupportedSingleKeyPayloadsReachTheEngine() {
         assertEquals('A',InputPolicy.key(false,0,listOf(29 to "A")))

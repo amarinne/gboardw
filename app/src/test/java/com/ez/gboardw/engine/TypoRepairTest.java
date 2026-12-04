@@ -1,16 +1,10 @@
 package com.ez.gboardw.engine;
 
 /**
- * T4: conservative typo repair at a real word boundary.
- *
- * A word that is not a legal Vietnamese spelling may be replaced by the one Vietnamese
- * reading of the same letters (accent fold) that is clearly the strongest. Everything
- * else keeps its current behaviour: legal Vietnamese (including deliberately ambiguous
- * readings such as "ban"), known English words, names, explicit Telex escapes, digits,
- * acronyms and identifier/URL/email tokens are never repaired.
- *
- * The corpus below is labeled: typo pairs must be repaired, negative pairs must stay
- * exactly as typed. The harmful-edit count across the negatives is asserted to be zero.
+ * Zero-autocorrect boundary contract: GboardW never guesses or inserts missing diacritics
+ * at word boundaries. Unmarked words, known English words, names, explicit Telex escapes,
+ * digits, acronyms, and identifier/URL/email tokens stay exactly as typed; Telex-typed
+ * Vietnamese words compose normally.
  */
 public final class TypoRepairTest {
     private static void equal(Object actual, Object expected) {
@@ -58,9 +52,7 @@ public final class TypoRepairTest {
 
     private static WordComposer throughCallbacks(Editor editor) throws Exception {
         CallbackHost callback = new CallbackHost(new RenamedCallback(editor),
-                RenamedCallback.class.getMethod("kick"),
-                RenamedCallback.class.getMethod("replace", String.class),
-                RenamedCallback.class.getMethod("insert", String.class));
+                RenamedCallback.class.getMethod("kick"));
         return new WordComposer(new GuardedHost(new GuardedHost.Editor() {
             public GuardedHost.Snapshot read() { return editor.read(); }
             public void replace(int before, String value) { editor.replace(before, value); }

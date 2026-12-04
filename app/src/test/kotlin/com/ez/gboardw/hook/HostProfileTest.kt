@@ -84,8 +84,6 @@ class HostProfileTest {
         f("press",FakeKind::class.java,"PRESS");f("code",FakeAction::class.java,"code");f("payload",FakeAction::class.java,"payload")
         m("physical",e,"physical")
         f("editor",RBase::class.java,"editor")
-        m("composingRegion",REditor::class.java,"region",Integer.TYPE,Integer.TYPE,CharSequence::class.java)
-        m("finishComposing",REditor::class.java,"finish")
         m("replaceText",REditor::class.java,"patch",Int::class.javaPrimitiveType!!,Int::class.javaPrimitiveType!!,
             CharSequence::class.java,Boolean::class.javaPrimitiveType!!,Boolean::class.javaPrimitiveType!!)
         m("surroundingText",REditor::class.java,"snapshot",Int::class.javaPrimitiveType!!,Int::class.javaPrimitiveType!!,Int::class.javaPrimitiveType!!)

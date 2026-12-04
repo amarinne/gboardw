@@ -1,0 +1,6 @@
+{
+  global:
+    Java_com_ez_gboardw_engine_NativeEngine_*;
+  local:
+    *;
+};
