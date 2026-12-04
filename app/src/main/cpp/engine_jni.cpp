@@ -2,8 +2,10 @@
 #include "AutoSwitchData.h"
 #include "Driver.h"
 #include <algorithm>
+#include <atomic>
 #include <jni.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -21,7 +23,8 @@ struct VnEntry {
 };
 
 static std::vector<VnEntry> vnIndex;
-static bool vnIndexBuilt = false;
+static std::atomic<bool> vnIndexBuilt{false};
+static std::mutex engineMutex;
 
 static char16_t toLowerVi(char16_t c) {
     if (c >= u'A' && c <= u'Z') return static_cast<char16_t>(c + 32);
@@ -82,8 +85,9 @@ static bool hasTripleRepeat(const std::string& s) {
 }
 
 static void ensureVnIndex() {
-    if (vnIndexBuilt) return;
-    vnIndexBuilt = true;
+    if (vnIndexBuilt.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(engineMutex);
+    if (vnIndexBuilt.load(std::memory_order_relaxed)) return;
     if (!driver) driver = std::make_unique<VikeyDriver>();
     vnIndex.reserve(kAutoSwitchVnCount);
     Uint16 rendered[MAX_BUFF];
@@ -113,6 +117,7 @@ static void ensureVnIndex() {
         dedup.push_back(std::move(e));
     }
     vnIndex.swap(dedup);
+    vnIndexBuilt.store(true, std::memory_order_release);
 }
 
 static char16_t stripToneVi(char16_t c) {
@@ -184,6 +189,7 @@ static bool keyFor(jchar c, Uint16& key, bool& shift) {
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_ez_gboardw_engine_NativeEngine_resetNative(JNIEnv*,jclass) {
+    std::lock_guard<std::mutex> lock(engineMutex);
     if (!driver) driver=std::make_unique<VikeyDriver>();
     driver->autoSwitch=true;
     driver->pauseAfterManual=0;
@@ -194,6 +200,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_ez_gboardw_engine_NativeEngine_resetN
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_ez_gboardw_engine_NativeEngine_importWordNative(JNIEnv* env, jclass, jstring word) {
+    std::lock_guard<std::mutex> lock(engineMutex);
     if (!driver) driver = std::make_unique<VikeyDriver>();
     if (!word) return JNI_FALSE;
     jsize len = env->GetStringLength(word);
@@ -206,6 +213,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_ez_gboardw_engine_NativeEngine_im
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_ez_gboardw_engine_NativeEngine_pressNative(JNIEnv* env,jclass,jchar c) {
+    std::lock_guard<std::mutex> lock(engineMutex);
     Uint16 key; bool shift;
     if (!driver || !keyFor(c,key,shift)) {
         env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),"Unsupported engine input");
