@@ -114,64 +114,71 @@ class StripAndClipboardTest {
         assertEquals("", ComposerSession.extractPreviousWord("xin chào. ", ""))
     }
 
-    @Test fun clipboardTrackerMatchesFcitx5TimeoutDeduplicationMaskingAndConsume() {
-        val tracker = ClipboardTracker(timeoutMs = 120_000L)
-        val t0 = 1_000_000L
-
-        assertTrue(tracker.onClipObserved("  https://example.com/a\nb  ", false, t0, t0))
-        val chip = tracker.current(t0 + 5_000L)!!
-        assertEquals("https://example.com/a b", chip.preview)
-        assertEquals("  https://example.com/a\nb  ", chip.text)
-
-        // Duplicate poll of same clip does not re-trigger.
-        assertFalse(tracker.onClipObserved("  https://example.com/a\nb  ", false, t0, t0 + 10_000L))
-
-        // Still alive at 119s, expires at 120s.
-        assertNotNull(tracker.current(t0 + 119_999L))
-        assertNull(tracker.current(t0 + 120_000L))
-
-        // Sensitive clips are masked with bullets and stay pasteable.
-        val t1 = t0 + 200_000L
-        assertTrue(tracker.onClipObserved("MySecretPass123", true, t1, t1))
-        val secretChip = tracker.current(t1 + 1_000L)!!
-        assertTrue(secretChip.sensitive)
-        assertTrue(secretChip.preview.all { it == '\u2022' })
-        assertEquals("MySecretPass123", tracker.consume())
-        assertNull(tracker.current(t1 + 2_000L))
-
-        // Consumed clip never resurrects on subsequent onStartInputView polls.
-        assertFalse(tracker.onClipObserved("MySecretPass123", true, t1, t1 + 3_000L))
-
-        // Dismissing hides clip permanently until a newer clip arrives.
-        val t2 = t1 + 10_000L
-        assertTrue(tracker.onClipObserved("hello", false, t2, t2))
-        assertTrue(tracker.dismiss())
-        assertNull(tracker.current(t2 + 100L))
-        assertNull(tracker.persistent())
-        assertFalse(tracker.onClipObserved("hello", false, t2, t2 + 200L))
-        assertTrue(tracker.onClipObserved("world", false, t2 + 500L, t2 + 500L))
+    @Test fun nativeAutoPasteDismissPolicyPreservesChipOnPasteAndTimeout() {
+        assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(0))  // text paste click
+        assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(1))  // image paste click
+        assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(9))  // 2-minute timeout
+        assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(7)) // matched/removed
+        assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(10)) // clipboard item deleted/replaced
     }
 
-    @Test fun persistentClipboardSlotSurvivesTimeoutAndRepeatQuickPastes() {
-        val tracker = ClipboardTracker(timeoutMs = 120_000L)
-        val t0 = 5_000_000L
+    @Test fun languageSwitcherCachesEntriesAndRefreshesOnlyOnAddOrRemove() {
+        data class FakeEntry(val id: String, val locale: Locale)
+        val en = FakeEntry("en", Locale.forLanguageTag("en-US"))
+        val vi = FakeEntry("vi", Locale.forLanguageTag("vi-VN"))
+        val ja = FakeEntry("ja", Locale.forLanguageTag("ja-JP"))
 
-        // Even an older pre-existing clip (copied 10 minutes ago) populates the persistent 4th slot.
-        assertTrue(tracker.onClipObserved("quick paste me", false, t0 - 600_000L, t0))
-        assertNull(tracker.current(t0)) // Idle banner stays hidden for old clips.
-        assertEquals("quick paste me", tracker.persistent()?.text)
+        var enabledList = listOf(en, vi)
+        var currentEntry: Any? = null
+        var localeReads = 0
+        var switchedTo: Any? = null
 
-        // Repeat quick-pastes from the persistent 4th slot keep it available.
-        assertEquals("quick paste me", tracker.consume(keepPersistent = true))
-        assertEquals("quick paste me", tracker.persistent()?.text)
-        assertEquals("quick paste me", tracker.consume(keepPersistent = true))
+        val switcher = LanguageSwitcher(
+            setCurrentEntry = { _, entry, _ -> switchedTo = entry },
+            fetchEnabledEntries = { enabledList },
+            fetchManager = { Any() },
+            fetchCurrentEntry = { currentEntry },
+            fetchLocale = { e -> localeReads++; (e as FakeEntry).locale },
+            switchReason = "LANGUAGE_PICKER",
+        )
 
-        // Explicit dismiss removes it from both surfaces until a new clip arrives.
-        assertTrue(tracker.dismiss())
-        assertNull(tracker.persistent())
-        assertFalse(tracker.onClipObserved("quick paste me", false, t0 - 600_000L, t0 + 1_000L))
-        assertTrue(tracker.onClipObserved("newer clip", false, t0 + 2_000L, t0 + 2_000L))
-        assertEquals("newer clip", tracker.persistent()?.text)
+        // Initial load builds cache once.
+        assertEquals(2, switcher.count())
+        assertEquals(1, switcher.rebuildCount)
+        assertEquals(2, localeReads)
+
+        // Repeated reads with unchanged list hit cache with 0 extra locale reflections.
+        val opts1 = switcher.listOptions(fallbackActiveLang = "vi")
+        val opts2 = switcher.listOptions(fallbackActiveLang = "vi")
+        assertEquals(1, switcher.rebuildCount)
+        assertEquals(2, localeReads)
+        assertFalse(opts1[0].isActive)
+        assertTrue(opts1[1].isActive)
+        assertEquals(opts1, opts2)
+
+        // Direct currentEntry match takes precedence over fallback language.
+        currentEntry = en
+        val opts3 = switcher.listOptions(fallbackActiveLang = "vi")
+        assertTrue(opts3[0].isActive)
+        assertFalse(opts3[1].isActive)
+        assertEquals(1, switcher.rebuildCount)
+
+        // Adding a language invalidates cache and refreshes once.
+        enabledList = listOf(en, vi, ja)
+        val opts4 = switcher.listOptions()
+        assertEquals(3, opts4.size)
+        assertEquals(2, switcher.rebuildCount)
+        assertEquals("JA", opts4[2].code)
+        assertEquals("日本", opts4[2].sublabel)
+
+        // Switching invokes target entry directly.
+        assertTrue(switcher.switchTo(ja))
+        assertEquals(ja, switchedTo)
+
+        // Removing a language refreshes cache cleanly.
+        enabledList = listOf(en, ja)
+        assertEquals(2, switcher.count())
+        assertEquals(3, switcher.rebuildCount)
     }
 
     @Test fun languagePopupLabelsAndGridColumnsFormatSixLanguagesCleanly() {

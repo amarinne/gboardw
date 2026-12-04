@@ -13,7 +13,7 @@ internal object HostProfile {
         "composerPending", "composerOverride", "ownChange", "eventKind", "press", "actions", "modifiers",
         "physical", "code", "payload", "editor", "replaceText", "surroundingText", "snapshotBefore", "snapshotSelected",
         "snapshotAfter", "snapshotOffset")
-    val optionalRoles = setOf("setCurrentEntry", "enabledEntries")
+    val optionalRoles = setOf("setCurrentEntry", "enabledEntries", "autoPasteExpired", "autoPasteDismiss")
     val rolesHash: String by lazy { sha256(roles.sorted().joinToString(",").toByteArray()) }
     private val IME_ID_REGEX = Regex("(?:[,{]\\s*)stringId=([^,}]+)")
 
@@ -33,7 +33,7 @@ internal object HostProfile {
                 val type = MethodType.fromMethodDescriptorString(member.substring(open), loader)
                 val method = owner.getDeclaredMethod(member.substring(0, open), *type.parameterArray())
                 require(method.returnType == type.returnType())
-                require(Modifier.isStatic(method.modifiers) == (role == "ownChange" || role == "enabledEntries"))
+                require(Modifier.isStatic(method.modifiers) == (role == "ownChange" || role == "enabledEntries" || role == "autoPasteExpired"))
                 require(role == "managerReceiver" || !method.isBridge && !method.isSynthetic)
                 method.isAccessible = true; methods[role] = method
             } else {

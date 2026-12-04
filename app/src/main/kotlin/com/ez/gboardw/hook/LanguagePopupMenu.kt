@@ -31,6 +31,8 @@ import kotlin.math.abs
  */
 internal class LanguagePopupMenu(
     private val switcherProvider: () -> LanguageSwitcher?,
+    private val activeLanguageProvider: () -> String,
+    private val onSwitching: (LanguageOption) -> Unit,
     private val onSwitched: () -> Unit,
 ) {
     private val handler = Handler(Looper.getMainLooper())
@@ -79,7 +81,7 @@ internal class LanguagePopupMenu(
                 cancelArm()
                 val switcher = switcherProvider() ?: return false
                 val globe = findTouchedGlobeKey(softKeyboardView, ev.x, ev.y) ?: return false
-                if (switcher.listOptions().size < 2) return false
+                if (switcher.count() < 2) return false
                 armedViewRef = WeakReference(softKeyboardView)
                 armedGlobeRef = WeakReference(globe)
                 downX = ev.x
@@ -159,7 +161,7 @@ internal class LanguagePopupMenu(
 
     private fun openPopup(hostView: View, globeView: View) {
         val switcher = switcherProvider() ?: return
-        val options = switcher.listOptions()
+        val options = switcher.listOptions(activeLanguageProvider())
         if (options.size < 2) return
         val ctx = hostView.context
         if (hostView.windowToken == null) return
@@ -332,6 +334,9 @@ internal class LanguagePopupMenu(
 
     private fun performSwitch(option: LanguageOption) {
         val switcher = switcherProvider() ?: return
+        if (!option.isActive) {
+            onSwitching(option)
+        }
         if (switcher.switchTo(option.entry)) {
             onSwitched()
         }

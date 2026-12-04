@@ -3,7 +3,6 @@ package com.ez.gboardw.hook
 import android.Manifest
 import android.app.Application
 import android.content.BroadcastReceiver
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -20,6 +19,7 @@ import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.File
 import java.lang.ref.WeakReference
+import java.lang.reflect.Modifier
 import java.util.Locale
 import java.util.Properties
 import org.json.JSONObject
@@ -53,12 +53,10 @@ class EngineHook : IXposedHookLoadPackage {
     @Volatile private var maxDispatchNanos = 0L
     @Volatile private var suggestionsAccepted = 0
     @Volatile private var clipsPasted = 0
+    @Volatile private var nativePasteHooked = false
     private var directory: File? = null
-    private var appContext: Context? = null
     private var imsRef: WeakReference<InputMethodService>? = null
     private var lastInputViewRef: WeakReference<View>? = null
-    private var clipboardManager: ClipboardManager? = null
-    private val clipboardTracker = ClipboardTracker()
     private var predictor: VietnamesePredictor? = null
     private var mainHandler: Handler? = null
     private var stripBar: SuggestionStripBar? = null
@@ -70,7 +68,6 @@ class EngineHook : IXposedHookLoadPackage {
         stripRefreshPending = false
         refreshStripNow()
     }
-    private val clipExpiryRunnable = Runnable { scheduleStripRefresh() }
 
     override fun handleLoadPackage(p: XC_LoadPackage.LoadPackageParam) {
         if (p.packageName != TARGET || p.processName != TARGET) return
@@ -112,7 +109,6 @@ class EngineHook : IXposedHookLoadPackage {
                         imsRef = WeakReference(ims)
                         runCatching {
                             tryAttachStrip(ims, lastInputViewRef?.get())
-                            pollSystemClipboard()
                             stripBar?.refreshThemeAndBounds()
                             scheduleStripRefresh()
                         }
@@ -129,7 +125,6 @@ class EngineHook : IXposedHookLoadPackage {
                         imsRef = WeakReference(ims)
                         runCatching {
                             tryAttachStrip(ims, lastInputViewRef?.get())
-                            pollSystemClipboard()
                             stripBar?.refreshThemeAndBounds()
                             scheduleStripRefresh()
                         }
@@ -174,8 +169,6 @@ class EngineHook : IXposedHookLoadPackage {
         stripBar?.let { return it }
         return SuggestionStripBar(
             onSuggestionTap = { item -> handleSuggestionTap(item) },
-            onClipboardPaste = { persistentSlot -> handleClipboardPaste(persistentSlot) },
-            onClipboardDismiss = { handleClipboardDismiss() },
         ).also { stripBar = it }
     }
 
@@ -183,64 +176,17 @@ class EngineHook : IXposedHookLoadPackage {
         languagePopup?.let { return it }
         return LanguagePopupMenu(
             switcherProvider = { languageSwitcher },
+            activeLanguageProvider = { lastLanguage },
+            onSwitching = {
+                mainHandler?.post {
+                    runCatching {
+                        tryAttachStrip(imsRef?.get(), lastInputViewRef?.get())
+                        ensureStripBar().showLanguageLoading()
+                    }
+                }
+            },
             onSwitched = { scheduleStripRefresh() },
         ).also { languagePopup = it }
-    }
-
-    private fun setupClipboardListener(context: Context) {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        clipboardManager = cm
-        runCatching {
-            cm.addPrimaryClipChangedListener {
-                pollSystemClipboard()
-                scheduleStripRefresh()
-            }
-        }
-        pollSystemClipboard()
-    }
-
-    private fun pollSystemClipboard() {
-        val cm = clipboardManager ?: return
-        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return
-        if (clip.itemCount <= 0) return
-        val desc = clip.description
-        val sensitive = desc.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
-        val ts = desc.timestamp
-        val item = clip.getItemAt(0)
-        val raw = item.text?.toString()
-            ?: appContext?.let { ctx -> runCatching { item.coerceToText(ctx)?.toString() }.getOrNull() }
-            ?: return
-        val now = System.currentTimeMillis()
-        if (clipboardTracker.onClipObserved(raw, sensitive, ts, now)) {
-            scheduleClipExpiry(now)
-        }
-    }
-
-    private fun scheduleClipExpiry(nowMs: Long) {
-        val handler = mainHandler ?: return
-        handler.removeCallbacks(clipExpiryRunnable)
-        val rem = clipboardTracker.remainingMs(nowMs)
-        if (rem > 0L) handler.postDelayed(clipExpiryRunnable, rem + 50L)
-    }
-
-    private fun handleClipboardPaste(persistentSlot: Boolean) {
-        val text = clipboardTracker.consume(keepPersistent = persistentSlot) ?: return
-        mainHandler?.removeCallbacks(clipExpiryRunnable)
-        runCatching { session?.beforeExternalPaste() }
-        val ic = imsRef?.get()?.currentInputConnection
-        if (ic != null) {
-            runCatching { ic.commitText(text, 1) }
-        }
-        clipsPasted++
-        lastCommittedWord = ""
-        scheduleStripRefresh()
-    }
-
-    private fun handleClipboardDismiss() {
-        if (clipboardTracker.dismiss()) {
-            mainHandler?.removeCallbacks(clipExpiryRunnable)
-            scheduleStripRefresh()
-        }
     }
 
     private fun handleSuggestionTap(item: SuggestionItem) {
@@ -268,12 +214,6 @@ class EngineHook : IXposedHookLoadPackage {
         if (bar.needsAttach()) {
             runCatching { tryAttachStrip(imsRef?.get(), lastInputViewRef?.get()) }
         }
-        if (clipboardTracker.persistent() == null) {
-            runCatching { pollSystemClipboard() }
-        }
-        val now = System.currentTimeMillis()
-        val idleClip = clipboardTracker.current(now)
-        val persistentClip = clipboardTracker.persistent()
         val active = session
         val suggestions = if (active != null && enabled && lastLanguage == "vi" && !active.isLiteralMode && !active.isMidWord) {
             val word = active.currentWord
@@ -284,7 +224,7 @@ class EngineHook : IXposedHookLoadPackage {
         } else {
             emptyList()
         }
-        runCatching { bar.update(idleClip, persistentClip, suggestions) }
+        runCatching { bar.update(suggestions) }
     }
 
     private fun prewarmNativeIndex() {
@@ -306,12 +246,10 @@ class EngineHook : IXposedHookLoadPackage {
     private fun initialize(context: Context, loader: ClassLoader) {
         if (directory != null) return
         val attachStartNs = System.nanoTime()
-        appContext = context
         mainHandler = Handler(Looper.getMainLooper())
         val dir = File(context.noBackupFilesDir, "gboardw-engine").apply { mkdirs() }
         directory = dir
         predictor = VietnamesePredictor(File(dir, "user_bigrams.tsv"))
-        setupClipboardListener(context)
         val config = Properties().apply {
             val file = File(dir, "config.properties")
             if (file.isFile && file.length() < 4096) runCatching { file.inputStream().use { load(it) } }
@@ -365,7 +303,8 @@ class EngineHook : IXposedHookLoadPackage {
                         .put("max_dispatch_us", maxDispatchUs)
                         .put("suggestions_accepted", suggestionsAccepted)
                         .put("clips_pasted", clipsPasted)
-                        .put("langs", languageSwitcher?.listOptions()?.size ?: 0)
+                        .put("native_paste_hooked", nativePasteHooked)
+                        .put("langs", languageSwitcher?.count() ?: 0)
                         .put("strip_state", stripBar?.debugState() ?: "uninitialized").toString()
                 }
             }
@@ -449,6 +388,7 @@ class EngineHook : IXposedHookLoadPackage {
                         lastLanguage = lang
                         lastIme = imeId
                         lastCommittedWord = ""
+                        mainHandler?.post { stripBar?.clearLanguageLoading() }
                         val editor = param.args[0] as EditorInfo
                         if (enabled && lang == "vi" && imeId == configuredIme && InputPolicy.supportsField(editor.inputType)) {
                             session = ComposerSession(
@@ -522,6 +462,42 @@ class EngineHook : IXposedHookLoadPackage {
                     })
                 }
             }
+            runCatching {
+                val expired = access.optionalMethod("autoPasteExpired")
+                val dismiss = access.optionalMethod("autoPasteDismiss")
+                if (expired != null && dismiss != null) {
+                    hooks += XposedBridge.hookMethod(expired, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            // Keep Gboard's native clipboard paste chip alive beyond the 2-minute stock timeout.
+                            param.result = false
+                        }
+                    })
+                    hooks += XposedBridge.hookMethod(dismiss, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val code = (param.args.getOrNull(0) as? Int) ?: return
+                            if (NativeAutoPastePolicy.shouldSuppressDismiss(code)) {
+                                param.result = null
+                            }
+                        }
+                    })
+                    // Rewire native text & image paste chip clicks so active VN preedit finishes cleanly first.
+                    val helperClass = expired.declaringClass
+                    helperClass.declaredMethods.filter {
+                        !Modifier.isStatic(it.modifiers) && it.returnType == Void.TYPE &&
+                            it.parameterCount == 3 && it.parameterTypes[0] == View::class.java
+                    }.forEach { clickMethod ->
+                        hooks += XposedBridge.hookMethod(clickMethod, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                runCatching { session?.beforeExternalPaste() }
+                                clipsPasted++
+                                lastCommittedWord = ""
+                                scheduleStripRefresh()
+                            }
+                        })
+                    }
+                    nativePasteHooked = true
+                }
+            }
             resolution = if (synchronous) "installed" else "installed_reactivate_field"
             log("hooks installed ($resolution); configured=$enabled")
         } catch (error: Throwable) {
@@ -565,4 +541,15 @@ class EngineHook : IXposedHookLoadPackage {
         const val DIAGNOSTIC = "com.ez.gboardw.DIAGNOSTIC"
         const val CONFIGURE = "com.ez.gboardw.CONFIGURE"
     }
+}
+
+/**
+ * Gboard AutoPasteSuggestionHelper dismiss reason codes:
+ * 0 = text chip clicked, 1 = image chip clicked, 9 = 2-minute timeout expired.
+ * Suppressing these keeps Gboard's native paste chip persistent (Fcitx5-style) across
+ * pastes and timeouts while still allowing explicit clip deletion/replacement (7, 10).
+ */
+internal object NativeAutoPastePolicy {
+    fun shouldSuppressDismiss(reasonCode: Int): Boolean =
+        reasonCode == 0 || reasonCode == 1 || reasonCode == 9
 }
