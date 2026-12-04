@@ -7,6 +7,8 @@ import java.lang.reflect.Proxy
 
 /** One active LatinIme field; all calls run on the host event thread. */
 internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
+    private val onStateChange: (() -> Unit)? = null,
+    private val onWordCommitted: ((prevWord: String, word: String) -> Unit)? = null,
     private val hostFactory: (CallbackHost) -> WordComposer.Host) {
     private val activeField = access.field("active")
     private val callbackField = access.field("callback")
@@ -32,12 +34,16 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     private var host: WordComposer.Host? = null
     val preeditActive get() = composer?.hasPending() == true
     val historyRetained get() = composer?.hasHistory() == true
+    val currentWord get() = composer?.activeWord() ?: ""
+    val isMidWord get() = composer?.isMidWord() == true
+    val isLiteralMode get() = composer?.isLiteralMode() == true
     val editorStatus get() = (host as? GuardedHost)?.status() ?: "idle"
     val reads get() = (host as? GuardedHost)?.reads() ?: 0
     val writes get() = (host as? GuardedHost)?.writes() ?: 0
     val begins get() = (host as? GuardedHost)?.begins() ?: 0
     val adoptions get() = (host as? GuardedHost)?.adoptions() ?: 0
     val readNanos get() = (host as? GuardedHost)?.readNanos() ?: 0L
+    fun previousWord(): String = extractPreviousWord((host as? GuardedHost)?.lastBefore() ?: "", currentWord)
     private val callback = callbackField.get(manager)
     private val composerType = activeField.type
     private var depth = 0
@@ -72,6 +78,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
             method == composerResetMethod -> {
                 clearInterestCache()
                 if (depth == 0) guarded { composer?.preserveWord() }
+                onStateChange?.invoke()
                 null
             }
             method == composerContextMethod -> {
@@ -82,6 +89,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                     if (activeField.get(manager) === receiver) {
                         guarded { retire(receiver) }
                     }
+                    onStateChange?.invoke()
                 }
                 null
             }
@@ -157,6 +165,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                 clearInterestCache()
                 val failed = composer!!.handoffInsertion() == WordComposer.Result.FAILED
                 if (isOurs()) retire(proxy)
+                onStateChange?.invoke()
                 failed
             }
             // LatinIme handles unsupported actions before it reaches its composer manager.
@@ -164,6 +173,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                 clearInterestCache()
                 val failed = composer!!.finishWord() == WordComposer.Result.FAILED
                 if (isOurs()) retire(proxy)
+                onStateChange?.invoke()
                 failed
             }
             // Commit separators before LatinIme can replace the active composing region.
@@ -232,10 +242,18 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                     val key = lastKey ?: return@guarded false
                     ensureComposer()
                     val activeComposer = composer!!
+                    val wordBefore = if (decision == Decision.SEPARATOR) activeComposer.activeWord() else ""
+                    val prevBefore = if (wordBefore.isNotEmpty()) previousWord() else ""
                     val handled = activeComposer.type(key)
                     val hasHistory = activeComposer.hasHistory()
                     if (handled) {
                         executions++
+                        if (decision == Decision.SEPARATOR && key == ' ' && wordBefore.isNotEmpty()) {
+                            val committedWord = previousWord()
+                            if (committedWord.isNotEmpty() && prevBefore.isNotEmpty()) {
+                                onWordCommitted?.invoke(prevBefore, committedWord)
+                            }
+                        }
                         try {
                             if (hasHistory && maySelect()) select()
                             else if (!hasHistory && isOurs()) retire(proxy)
@@ -243,14 +261,20 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                             runCatching { activeComposer.close() }
                             fail(error)
                         }
+                        onStateChange?.invoke()
                     } else if (!hasHistory && isOurs()) {
                         runCatching { retire(proxy) }
+                        onStateChange?.invoke()
                     }
                     handled
                 }
                 // A press action we do not type ends the word. FAILED may have left a
                 // partial write, so the action is consumed instead of reaching stock.
-                Decision.BOUNDARY -> composer?.finishWord() == WordComposer.Result.FAILED
+                Decision.BOUNDARY -> {
+                    val failed = composer?.finishWord() == WordComposer.Result.FAILED
+                    onStateChange?.invoke()
+                    failed
+                }
                 else -> false
             }
         } finally {
@@ -266,6 +290,37 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
         composer = WordComposer(host)
     }
 
+    fun acceptSuggestion(replacement: String, appendSpace: Boolean): Boolean = guarded {
+        if (closed) return@guarded false
+        clearInterestCache()
+        ensureComposer()
+        val activeComposer = composer ?: return@guarded false
+        val applied = activeComposer.acceptSuggestion(replacement, appendSpace)
+        if (applied) {
+            executions++
+            val hasHistory = activeComposer.hasHistory()
+            try {
+                if (hasHistory && maySelect()) select()
+                else if (!hasHistory && isOurs()) retire(proxy)
+            } catch (error: Throwable) {
+                runCatching { activeComposer.close() }
+                fail(error)
+            }
+            onStateChange?.invoke()
+        }
+        applied
+    }
+
+    fun beforeExternalPaste() {
+        if (closed) return
+        clearInterestCache()
+        guarded {
+            composer?.finishWord()
+            if (isOurs()) runCatching { retire(proxy) }
+        }
+        onStateChange?.invoke()
+    }
+
     fun finish() {
         closed = true
         clearInterestCache()
@@ -274,6 +329,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
             // Stock deactivation must not process the same composing state through our proxy again.
             if (isOurs()) retire(proxy)
         }
+        onStateChange?.invoke()
     }
 
     fun abandon() {
@@ -281,6 +337,32 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
         clearInterestCache()
         try { composer?.abandon() }
         finally { if (isOurs()) activeField.set(manager, null) }
+        onStateChange?.invoke()
+    }
+
+    companion object {
+        internal fun extractPreviousWord(beforeText: String, activeWord: String): String {
+            if (beforeText.isEmpty()) return ""
+            var end = beforeText.length
+            if (activeWord.isNotEmpty() && beforeText.endsWith(activeWord)) {
+                end -= activeWord.length
+            }
+            // Only predict across spaces; sentence punctuation or empty prefix yields no previous word.
+            var sawSpace = false
+            while (end > 0 && beforeText[end - 1] == ' ') {
+                sawSpace = true
+                end--
+            }
+            if (!sawSpace || end == 0) return ""
+            var start = end
+            while (start > 0) {
+                val cp = beforeText.codePointBefore(start)
+                if (!Character.isLetter(cp) && Character.getType(cp) != Character.NON_SPACING_MARK.toInt()
+                    && Character.getType(cp) != Character.COMBINING_SPACING_MARK.toInt()) break
+                start -= Character.charCount(cp)
+            }
+            return if (start < end) beforeText.substring(start, end) else ""
+        }
     }
 
     private fun fail(error: Throwable) {
