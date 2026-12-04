@@ -9,7 +9,7 @@ import org.luckypray.dexkit.DexKitCacheBridge
 import org.luckypray.dexkit.query.matchers.MethodMatcher
 
 internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.RecyclableBridge, private val loader: ClassLoader) {
-    companion object { const val REVISION = "semantic7" }
+    companion object { const val REVISION = "semantic8" }
 
     private val start = System.nanoTime()
     private var queries = 0
@@ -170,6 +170,23 @@ internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.Recyclabl
             }.distinct())
             put("setCurrentEntry", setCurrent)
             put("enabledEntries", enabled)
+        }
+        // Optional native AutoPasteSuggestionHelper roles for rewiring Gboard's native paste chip.
+        runCatching {
+            val helperToString = one("autoPasteToString", MethodMatcher.create()
+                .usingEqStrings("AutoPasteSuggestionHelper{ clipItems = ")
+                .returnType(String::class.java).paramCount(0))
+            val helper = helperToString.declaringClass
+            val expired = unique("autoPasteExpired", helper.declaredMethods.filter {
+                Modifier.isStatic(it.modifiers) && it.returnType == bool &&
+                    it.parameterCount == 1 && List::class.java.isAssignableFrom(it.parameterTypes[0])
+            })
+            val dismiss = unique("autoPasteDismiss", helper.declaredMethods.filter {
+                !Modifier.isStatic(it.modifiers) && it.returnType == void &&
+                    it.parameterCount == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType
+            })
+            put("autoPasteExpired", expired)
+            put("autoPasteDismiss", dismiss)
         }
         return symbols.toMap()
     }
