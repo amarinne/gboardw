@@ -8,18 +8,26 @@ plugins {
 }
 
 val upstreamDir = file("src/main/cpp/vikey")
-val upstreamPin = JsonSlurper().parse(File(upstreamDir, "UPSTREAM.json")) as Map<*, *>
-check(upstreamPin["revision"] == "a2df74f1c44a7f9c0aafbf8541cf473002780946")
-val pinnedFiles = upstreamPin["files"] as Map<*, *>
-check(upstreamDir.walkTopDown().filter { it.isFile }.map { it.relativeTo(upstreamDir).path }.toSet()
-    == pinnedFiles.keys + "UPSTREAM.json")
-pinnedFiles.forEach { (path, expected) ->
-    val digest = MessageDigest.getInstance("SHA-256").digest(File(upstreamDir, path.toString()).readBytes())
-    check(digest.joinToString("") { "%02x".format(it) } == expected) { "Vikey source changed: $path" }
+val verifyVikeyUpstream by tasks.registering {
+    inputs.dir(upstreamDir)
+    val stamp = layout.buildDirectory.file("vikey-upstream.verified")
+    outputs.file(stamp)
+    doLast {
+        val upstreamPin = JsonSlurper().parse(File(upstreamDir, "UPSTREAM.json")) as Map<*, *>
+        check(upstreamPin["revision"] == "a2df74f1c44a7f9c0aafbf8541cf473002780946")
+        val pinnedFiles = upstreamPin["files"] as Map<*, *>
+        check(upstreamDir.walkTopDown().filter { it.isFile }.map { it.relativeTo(upstreamDir).path }.toSet()
+            == pinnedFiles.keys + "UPSTREAM.json")
+        pinnedFiles.forEach { (path, expected) ->
+            val digest = MessageDigest.getInstance("SHA-256").digest(File(upstreamDir, path.toString()).readBytes())
+            check(digest.joinToString("") { "%02x".format(it) } == expected) { "Vikey source changed: $path" }
+        }
+        stamp.get().asFile.apply { parentFile.mkdirs(); writeText(upstreamPin["revision"].toString() + "\n") }
+    }
 }
 
 val sourceHash = MessageDigest.getInstance("SHA-256")
-rootProject.file("app/src").walkTopDown().filter { it.isFile }.sortedBy { it.path }.forEach { file ->
+rootProject.file("app/src/main").walkTopDown().filter { it.isFile }.sortedBy { it.path }.forEach { file ->
     sourceHash.update(file.relativeTo(rootProject.projectDir).path.toByteArray())
     sourceHash.update(file.readBytes())
 }
@@ -40,8 +48,8 @@ android {
         applicationId = "com.ez.gboardw"
         minSdk = 31
         targetSdk = 36
-        versionCode = 13
-        versionName = "0.4.0"
+        versionCode = 14
+        versionName = "0.4.1"
         buildConfigField("String", "BUILD_ID", "\"$buildId\"")
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
@@ -58,7 +66,8 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName("release")
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
     buildFeatures { buildConfig = true }
@@ -73,6 +82,7 @@ android {
 }
 
 val buildVikeyNative by tasks.registering(Exec::class) {
+    dependsOn(verifyVikeyUpstream)
     inputs.dir(file("src/main/cpp"))
     outputs.dir(nativeOutput)
     commandLine("bash", file("src/main/cpp/build.sh"),
@@ -85,6 +95,7 @@ tasks.matching { it.name == "validateSigningRelease" }.configureEach {
 
 val hostNativeOutput = layout.buildDirectory.dir("host-native")
 val buildHostNative by tasks.registering {
+    dependsOn(verifyVikeyUpstream)
     inputs.dir(file("src/main/cpp"))
     inputs.file(file("src/test/cpp/driver.cpp"))
     outputs.files(hostNativeOutput.map { it.file("libvikey.so") }, hostNativeOutput.map { it.file("driver") })

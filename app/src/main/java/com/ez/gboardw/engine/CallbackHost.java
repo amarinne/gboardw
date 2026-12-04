@@ -8,22 +8,16 @@ public final class CallbackHost {
     private final Object callback;
     private final Method begin;
 
-    public CallbackHost(Object callback, Method begin, Method compose, Method commit) {
-        check(callback, begin);
-        check(callback, compose, String.class);
-        check(callback, commit, String.class);
-        if (compose.equals(commit)) throw new IllegalArgumentException("Distinct callbacks required");
-        this.callback = callback;
-        this.begin = begin;
-    }
-
-    private static void check(Object receiver, Method method, Class<?>... parameters) {
-        if (!method.getDeclaringClass().isInstance(receiver)
-                || Modifier.isStatic(method.getModifiers()) || method.getReturnType() != void.class
-                || !java.util.Arrays.equals(method.getParameterTypes(), parameters)) {
+    public CallbackHost(Object callback, Method begin) {
+        if (!begin.getDeclaringClass().isInstance(callback)
+                || Modifier.isStatic(begin.getModifiers())
+                || begin.getReturnType() != void.class
+                || begin.getParameterCount() != 0) {
             throw new IllegalArgumentException("Rejected callback shape");
         }
-        method.setAccessible(true);
+        begin.setAccessible(true);
+        this.callback = callback;
+        this.begin = begin;
     }
 
     public void begin() {

@@ -9,10 +9,12 @@ import java.util.Locale
 internal object HostProfile {
     val roles = setOf("handle", "managerReceiver", "activate", "deactivate", "manager", "locale",
         "definition", "accept", "dispatch", "select", "retire", "active", "callback", "begin", "compose",
-        "commit", "finishComposing", "composingRegion", "clearSuggestions", "composerAccept", "composerDispatch", "composerReset", "composerContext",
+        "commit", "clearSuggestions", "composerAccept", "composerDispatch", "composerReset", "composerContext",
         "composerPending", "composerOverride", "ownChange", "eventKind", "press", "actions", "modifiers",
         "physical", "code", "payload", "editor", "replaceText", "surroundingText", "snapshotBefore", "snapshotSelected",
         "snapshotAfter", "snapshotOffset")
+    val rolesHash: String by lazy { sha256(roles.sorted().joinToString(",").toByteArray()) }
+    private val IME_ID_REGEX = Regex("(?:[,{]\\s*)stringId=([^,}]+)")
 
     fun preflight(descriptors: Map<String,String>, loader: ClassLoader): Access {
         require(descriptors.keys == roles) { "Incomplete descriptor group" }
@@ -94,13 +96,6 @@ internal object HostProfile {
         for (role in listOf("compose", "commit")) method(role, callback, void, String::class.java)
         val editor = a.field("editor")
         require(editor.declaringClass.isAssignableFrom(latin) && editor.type.isInterface)
-        val finish = a.method("finishComposing")
-        require(finish.declaringClass.isInterface && finish.declaringClass.isAssignableFrom(editor.type)
-            && finish.returnType == void && finish.parameterCount == 0)
-        val region = a.method("composingRegion")
-        require(region.declaringClass.isInterface && region.declaringClass.isAssignableFrom(editor.type)
-            && region.returnType == void && region.parameterTypes.contentEquals(arrayOf(
-                Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!, CharSequence::class.java)))
         val replace = a.method("replaceText")
         require(replace.declaringClass.isInterface && replace.declaringClass.isAssignableFrom(editor.type)
             && replace.returnType == void && replace.parameterTypes.contentEquals(arrayOf(
@@ -124,7 +119,7 @@ internal object HostProfile {
     fun imeId(definition: Any): String {
         val text = definition.toString()
         require(text.length <= 16384)
-        val matches = Regex("(?:[,{]\\s*)stringId=([^,}]+)").findAll(text).toList()
+        val matches = IME_ID_REGEX.findAll(text).toList()
         require(matches.size == 1)
         return matches.single().groupValues[1].trim().also { require(it.isNotEmpty() && it.length <= 200) }
     }

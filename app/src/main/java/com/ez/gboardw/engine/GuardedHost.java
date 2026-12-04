@@ -9,31 +9,63 @@ public final class GuardedHost implements WordComposer.Host {
         /** Ends any host composing span and resets host composer state before our first write. */
         void begin();
         void replace(int before, String value);
-        /** Deletes {@code before} characters; false when this host cannot express the deletion. */
-        default boolean delete(int before) { replace(before, ""); return true; }
         /** Deletes {@code before} characters against a verified snapshot. */
-        default boolean delete(Snapshot expected, int before) { return delete(before); }
+        default boolean delete(Snapshot expected, int before) { replace(before, ""); return true; }
         /** True when {@link #delete} can remove {@code before} characters at this snapshot. */
         default boolean canDelete(Snapshot snapshot, int before) { return true; }
     }
     private final Editor editor;
-    private String status = "idle";
+    private volatile String status = "idle";
     public String status() { return status; }
     private WordComposer.Result result(WordComposer.Result value, String reason) { status = reason; return value; }
     private Object connection;
     private int anchor = -1;
     private String left = "", right = "";
     private boolean begun;
-    public GuardedHost(Editor editor) {
-        if (WordComposer.MAX_TEXT > BEFORE_LENGTH - CONTEXT_LENGTH)
-            throw new IllegalStateException("Snapshot window smaller than the owned text bound");
-        this.editor = editor;
+    private int eventDepth;
+    private Snapshot cachedSnapshot;
+    private boolean hasCachedSnapshot;
+    private int readCount, writeCount, beginCount, adoptionCount;
+    private long readNanos;
+
+    public GuardedHost(Editor editor) { this.editor = editor; }
+    public int reads() { return readCount; }
+    public int writes() { return writeCount; }
+    public int begins() { return beginCount; }
+    public int adoptions() { return adoptionCount; }
+    public long readNanos() { return readNanos; }
+
+    public void beginEvent() { eventDepth++; }
+    public void endEvent() {
+        if (eventDepth > 0 && --eventDepth == 0) invalidateSnapshot();
     }
-    public void forget() { connection = null; anchor = -1; left = right = ""; begun = false; }
+    private void invalidateSnapshot() { cachedSnapshot = null; hasCachedSnapshot = false; }
+    private Snapshot readSnapshot() {
+        if (eventDepth > 0 && hasCachedSnapshot) return cachedSnapshot;
+        long startNs = System.nanoTime();
+        Snapshot s = editor.read();
+        readNanos += System.nanoTime() - startNs;
+        readCount++;
+        if (eventDepth > 0) {
+            cachedSnapshot = s;
+            hasCachedSnapshot = true;
+        }
+        return s;
+    }
+
+    public void forget() { connection = null; anchor = -1; left = right = ""; begun = false; invalidateSnapshot(); }
+
+    public void trimPrefix(int count, String trimmed) {
+        if (anchor < 0 || count <= 0) return;
+        anchor += count;
+        String combined = left + trimmed;
+        left = combined.substring(Math.max(0, combined.length() - CONTEXT_LENGTH));
+        invalidateSnapshot();
+    }
 
     public WordComposer.WordOffer offerSurroundingWord() {
         try {
-            Snapshot s = editor.read();
+            Snapshot s = readSnapshot();
             if (!completeBefore(s)) return null;
             int from = s.before().length();
             while (from > 0) {
@@ -53,7 +85,7 @@ public final class GuardedHost implements WordComposer.Host {
             }
             if (letterStart > from && letterStart < s.before().length()) from = letterStart;
             String word = s.before().substring(from);
-            if (!RenderedWord.supported(word) || !word.codePoints().anyMatch(Character::isLetter)) return null;
+            if (!RenderedWord.supported(word) || !hasLetter(word)) return null;
             int suffixEnd = 0;
             while (suffixEnd < s.after().length()) {
                 int c = s.after().codePointAt(suffixEnd);
@@ -75,19 +107,21 @@ public final class GuardedHost implements WordComposer.Host {
 
     private boolean adoptOffered(Snapshot offered, String word) {
         try {
-            Snapshot s = editor.read();
+            Snapshot s = readSnapshot();
             if (s == null || s.connection() != offered.connection() || !s.equals(offered)) return false;
             connection = s.connection(); anchor = s.start() - word.length();
             begun = false;
-            String prefix = s.before().substring(0, s.before().length() - word.length());
-            left = prefix.substring(Math.max(0, prefix.length() - CONTEXT_LENGTH)); right = s.after();
+            int prefixLen = s.before().length() - word.length();
+            left = s.before().substring(Math.max(0, prefixLen - CONTEXT_LENGTH), prefixLen);
+            right = s.after();
+            adoptionCount++;
             return true;
         } catch (RuntimeException error) { return false; }
     }
 
     public boolean literalToken() {
         try {
-            Snapshot s = editor.read();
+            Snapshot s = readSnapshot();
             if (!completeBefore(s)) return false;
             return WordComposer.isLiteralToken(WordComposer.lastToken(s.before()));
         } catch (RuntimeException | LinkageError error) { return false; }
@@ -95,7 +129,7 @@ public final class GuardedHost implements WordComposer.Host {
 
     public boolean digitWordStart() {
         try {
-            Snapshot s = editor.read();
+            Snapshot s = readSnapshot();
             if (!completeBefore(s) || s.before().isEmpty()) return false;
             int from = s.before().length();
             while (from > 0 && Character.isDigit(s.before().codePointBefore(from)))
@@ -109,14 +143,14 @@ public final class GuardedHost implements WordComposer.Host {
 
     public boolean splitGrapheme() {
         try {
-            Snapshot s = editor.read();
+            Snapshot s = readSnapshot();
             return usable(s) && splitGrapheme(s);
         } catch (RuntimeException | LinkageError error) { return false; }
     }
 
     public boolean atWordBoundary() {
         try {
-            Snapshot s = editor.read();
+            Snapshot s = readSnapshot();
             if (!completeBefore(s)) return false;
             if (s.before().isEmpty()) return s.start() == 0;
             int c = s.before().codePointBefore(s.before().length());
@@ -124,6 +158,14 @@ public final class GuardedHost implements WordComposer.Host {
         } catch (RuntimeException | LinkageError error) { return false; }
     }
 
+    private static boolean hasLetter(String word) {
+        for (int i = 0; i < word.length(); ) {
+            int cp = word.codePointAt(i);
+            if (Character.isLetter(cp)) return true;
+            i += Character.charCount(cp);
+        }
+        return false;
+    }
     private static boolean usable(Snapshot s) {
         return s != null && s.connection() != null && s.start() >= 0 && s.start() == s.end();
     }
@@ -145,20 +187,28 @@ public final class GuardedHost implements WordComposer.Host {
     }
 
     public boolean contextMatches(String owned) {
-        try { return matches(editor.read(), owned); }
+        try { return matches(readSnapshot(), owned); }
         catch (RuntimeException | LinkageError error) { return false; }
     }
 
     private boolean matches(Snapshot s, String owned) {
         return s != null && s.connection() == connection && s.start() == s.end()
-            && s.start() == anchor + owned.length() && s.before().endsWith(left + owned)
+            && s.start() == anchor + owned.length() && endsWithConcat(s.before(), left, owned)
             && s.after().equals(right);
+    }
+
+    private static boolean endsWithConcat(String value, String first, String second) {
+        int len = first.length() + second.length();
+        int offset = value.length() - len;
+        if (offset < 0) return false;
+        return value.regionMatches(offset, first, 0, first.length())
+            && value.regionMatches(offset + first.length(), second, 0, second.length());
     }
 
     public WordComposer.Result apply(String owned, String next) {
         boolean wrote = false;
         try {
-            Snapshot initial = editor.read();
+            Snapshot initial = readSnapshot();
             if (anchor < 0) {
                 if (!owned.isEmpty() || !usable(initial)) return result(WordComposer.Result.REJECTED, "snapshot_unavailable");
                 connection = initial.connection(); anchor = initial.start();
@@ -170,29 +220,45 @@ public final class GuardedHost implements WordComposer.Host {
             while (common < owned.length() && common < next.length()
                     && owned.charAt(common) == next.charAt(common)) common++;
             String replacement = next.substring(common);
-            boolean deleting = !owned.equals(next) && replacement.isEmpty();
+            boolean changed = !owned.equals(next);
+            boolean deleting = changed && replacement.isEmpty();
             int count = owned.length() - common;
             if (deleting && !editor.canDelete(initial, count))
                 return result(WordComposer.Result.REJECTED, "delete_unsupported");
             Snapshot verified = initial;
             if (!begun) {
-                wrote = true; editor.begin(); begun = true;
-                verified = editor.read();
+                wrote = true;
+                invalidateSnapshot();
+                beginCount++;
+                editor.begin();
+                begun = true;
+                verified = readSnapshot();
                 if (!matches(verified, owned))
                     return result(WordComposer.Result.FAILED, "begin_context_changed");
+                if (deleting && !editor.canDelete(verified, count))
+                    return result(WordComposer.Result.FAILED, "delete_unsupported");
             }
-            if (!owned.equals(next)) {
-                wrote = true;
+            if (changed) {
+                invalidateSnapshot();
                 if (deleting) {
+                    boolean preWrite = !wrote;
+                    wrote = true;
                     if (!editor.delete(verified, count))
-                        return result(WordComposer.Result.FAILED, "delete_failed");
+                        return result(preWrite ? WordComposer.Result.REJECTED : WordComposer.Result.FAILED, "delete_failed");
+                    writeCount++;
                 } else {
+                    wrote = true;
+                    writeCount++;
                     editor.replace(count, replacement);
                 }
+            } else if (!wrote) {
+                return result(WordComposer.Result.APPLIED, "applied");
             }
-            if (!matches(editor.read(), next)) return result(WordComposer.Result.FAILED, "readback_mismatch");
+            invalidateSnapshot();
+            if (!matches(readSnapshot(), next)) return result(WordComposer.Result.FAILED, "readback_mismatch");
             return result(WordComposer.Result.APPLIED, "applied");
         } catch (RuntimeException | LinkageError error) {
+            invalidateSnapshot();
             return result(wrote ? WordComposer.Result.FAILED : WordComposer.Result.REJECTED, wrote ? "write_failed" : "read_failed");
         }
     }

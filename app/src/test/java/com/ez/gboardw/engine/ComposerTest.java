@@ -45,14 +45,12 @@ public final class ComposerTest {
         public void kick() { editor.begin(); }
         public void replace(String text) { throw new AssertionError("Unexpected composing callback"); }
         public void insert(String text) { throw new AssertionError("Unexpected commit callback"); }
-        public static void wrong(String text) {}
+        public static void wrong() {}
     }
 
     private static WordComposer throughCallbacks(Editor editor) throws Exception {
         CallbackHost callback = new CallbackHost(new RenamedCallback(editor),
-                RenamedCallback.class.getMethod("kick"),
-                RenamedCallback.class.getMethod("replace", String.class),
-                RenamedCallback.class.getMethod("insert", String.class));
+                RenamedCallback.class.getMethod("kick"));
         return new WordComposer(new GuardedHost(new GuardedHost.Editor() {
             public GuardedHost.Snapshot read() { return editor.read(); }
             public void replace(int before, String value) { editor.replace(before, value); }
@@ -388,15 +386,11 @@ public final class ComposerTest {
         composer.close();
 
         try {
-            new CallbackHost(new RenamedCallback(editor), RenamedCallback.class.getMethod("kick"),
-                    RenamedCallback.class.getMethod("wrong", String.class),
-                    RenamedCallback.class.getMethod("insert", String.class));
+            new CallbackHost(new RenamedCallback(editor), RenamedCallback.class.getMethod("wrong"));
             throw new AssertionError("Static callback accepted");
         } catch (IllegalArgumentException expected) {}
         try {
-            new CallbackHost(new Object(), RenamedCallback.class.getMethod("kick"),
-                    RenamedCallback.class.getMethod("replace", String.class),
-                    RenamedCallback.class.getMethod("insert", String.class));
+            new CallbackHost(new Object(), RenamedCallback.class.getMethod("kick"));
             throw new AssertionError("Wrong receiver accepted");
         } catch (IllegalArgumentException expected) {}
     }

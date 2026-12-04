@@ -80,10 +80,7 @@ class UxAuditTest {
             m("select",man,"select",c);m("retire",man,"retire",c)
             m("begin",cb,"begin");m("compose",cb,"compose",String::class.java);m("commit",cb,"commit",String::class.java);m("clearSuggestions",cb,"clear")
             m("surroundingText",Backend::class.java,"snapshot",Integer.TYPE,Integer.TYPE,Integer.TYPE)
-            m("composingRegion",Backend::class.java,"region",Integer.TYPE,Integer.TYPE,CharSequence::class.java)
-            m("finishComposing",Backend::class.java,"finish")
             m("replaceText",Backend::class.java,"patch",Integer.TYPE,Integer.TYPE,CharSequence::class.java,java.lang.Boolean.TYPE,java.lang.Boolean.TYPE)
-            m("deleteText",Backend::class.java,"erase",Integer.TYPE,Integer.TYPE)
             m("snapshotBefore",BridgeSnapshot::class.java,"left");m("snapshotSelected",BridgeSnapshot::class.java,"selection");m("snapshotAfter",BridgeSnapshot::class.java,"right")
             f("snapshotOffset",BridgeSnapshot::class.java,"offset");f("editor",Ime::class.java,"editor")
             f("active",man,"active");f("callback",man,"callback");f("eventKind",e,"kind");f("press",FakeKind::class.java,"PRESS")
@@ -408,5 +405,89 @@ class UxAuditTest {
         assertEquals("cheese",f.backend.text)
         assertFalse(f.session.historyRetained)
         assertNull(f.manager.active)
+    }
+    @Test fun preexistingMaxLengthWordsDoNotRecurseAndHandOffCleanly() {
+        for (len in listOf(511, 512, 513)) {
+            val f = Fixture()
+            val base = "b".repeat(len)
+            f.backend.replaceAll(base)
+            f.keys("a")
+            assertEquals("len=$len", base + "a", f.backend.text)
+            val fBs = Fixture()
+            fBs.backend.replaceAll(base)
+            fBs.keys("\b")
+            assertEquals("bs len=$len", "b".repeat(len - 1), fBs.backend.text)
+        }
+    }
+    @Test fun silentCaretMoveAppliesFirstKeyDigitAndSplitGraphemeGuards() {
+        val f = Fixture()
+        f.keys("ca")
+        assertEquals("ca", f.backend.text)
+        // Silent caret move to "100|" without composerContext notification: W must stay literal.
+        f.backend.replaceAll("100")
+        f.keys("w")
+        assertEquals("100w", f.backend.text)
+        // Silent caret move into a split grapheme ("a|\u0301"): stock must own the key.
+        val f2 = Fixture()
+        f2.keys("ca")
+        f2.backend.text = "a\u0301"; f2.backend.cursor = 1; f2.backend.end = 1
+        val writesBefore = f2.backend.writes
+        assertFalse(f2.event(FakeEvent(FakeKind.PRESS, arrayOf(FakeAction(29, "s")))))
+        assertEquals(writesBefore, f2.backend.writes)
+    }
+    @Test fun resumedUrlStaysLiteralAfterReactivation() {
+        val f = Fixture()
+        f.backend.replaceAll("https://ba")
+        f.keys("s ")
+        assertEquals("https://bas ", f.backend.text)
+    }
+    @Test fun editorReadAndMidWordBudgetsStayTight() {
+        // First letter: <= 3 reads (1 pre-read, 1 post-begin, 1 readback).
+        val f = Fixture()
+        f.key('a')
+        assertTrue("word start reads=${f.backend.reads}", f.backend.reads <= 3)
+        // Steady letter: <= 2 reads (1 pre-read, 1 readback).
+        val r0 = f.backend.reads
+        f.key('s')
+        assertTrue("steady letter reads=${f.backend.reads - r0}", f.backend.reads - r0 <= 2)
+        assertEquals("á", f.backend.text)
+        // Steady backspace: <= 2 reads.
+        val r1 = f.backend.reads
+        f.key('\b')
+        assertTrue("steady backspace reads=${f.backend.reads - r1}", f.backend.reads - r1 <= 2)
+
+        // Backspace adopting an existing word: <= 4 reads (down from 9).
+        val fAdoptBs = Fixture()
+        fAdoptBs.backend.replaceAll("prefix cà")
+        val rBs = fAdoptBs.backend.reads
+        fAdoptBs.key('\b')
+        assertEquals("prefix c", fAdoptBs.backend.text)
+        assertTrue("adopt backspace reads=${fAdoptBs.backend.reads - rBs}", fAdoptBs.backend.reads - rBs <= 4)
+
+        // Persistent mid-word edits: key 1 <= 3 reads + 1 begin; keys 2..4 <= 2 reads each, 0 extra begins/retires!
+        val fMid = Fixture()
+        fMid.backend.text = "hoang"; fMid.backend.cursor = 3; fMid.backend.end = 3
+        fMid.key('f')
+        assertEquals("hoàng", fMid.backend.text)
+        assertEquals(3, fMid.backend.cursor)
+        assertTrue("mid-word first key reads=${fMid.backend.reads}", fMid.backend.reads <= 3)
+        val beginsAfterFirst = fMid.session.begins
+        val retiresAfterFirst = fMid.session.retires
+        for ((ch, expected) in listOf('s' to "hoáng", 'z' to "hoang", 'f' to "hoàng")) {
+            val rBefore = fMid.backend.reads
+            fMid.key(ch)
+            assertEquals(expected, fMid.backend.text)
+            assertEquals(3, fMid.backend.cursor)
+            assertTrue("mid-word repeat '$ch' reads=${fMid.backend.reads - rBefore}", fMid.backend.reads - rBefore <= 2)
+        }
+        assertEquals("mid-word repeats must not re-begin", beginsAfterFirst, fMid.session.begins)
+        assertEquals("mid-word repeats must not retire", retiresAfterFirst, fMid.session.retires)
+
+        // Continuous long paragraph (>600 chars) slides cleanly without hitting the 512-char cap.
+        val fLong = Fixture()
+        repeat(120) { fLong.keys("tooi ") }
+        fLong.keys("vieetj ")
+        assertTrue(fLong.backend.text.endsWith("tôi việt "))
+        assertEquals(1, fLong.session.begins)
     }
 }

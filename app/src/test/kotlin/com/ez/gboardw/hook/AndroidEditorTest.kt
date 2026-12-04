@@ -52,19 +52,14 @@ class AndroidEditorTest {
     private fun fixture(): Pair<AndroidEditor,BridgeIme> {
         val ime=BridgeIme(BridgeBackend());val callback=BridgeCallback(ime.editor)
         val access=Access(mapOf(
-            "composingRegion" to BridgeBackend::class.java.getMethod("region",Integer.TYPE,Integer.TYPE,CharSequence::class.java),
-            "finishComposing" to BridgeBackend::class.java.getMethod("finish"),
             "surroundingText" to BridgeBackend::class.java.getMethod("read",Integer.TYPE,Integer.TYPE,Integer.TYPE),
             "replaceText" to BridgeBackend::class.java.getMethod("patch",Integer.TYPE,Integer.TYPE,CharSequence::class.java,java.lang.Boolean.TYPE,java.lang.Boolean.TYPE),
-            "deleteText" to BridgeBackend::class.java.getMethod("erase",Integer.TYPE,Integer.TYPE),
             "snapshotBefore" to BridgeSnapshot::class.java.getMethod("left"),
             "snapshotSelected" to BridgeSnapshot::class.java.getMethod("selection"),
             "snapshotAfter" to BridgeSnapshot::class.java.getMethod("right")),mapOf(
             "editor" to BridgeIme::class.java.getField("editor"),
             "snapshotOffset" to BridgeSnapshot::class.java.getField("offset")))
-        return Pair(AndroidEditor(ime,CallbackHost(callback,BridgeCallback::class.java.getMethod("begin"),
-            BridgeCallback::class.java.getMethod("compose",String::class.java),
-            BridgeCallback::class.java.getMethod("commit",String::class.java)),access),ime)
+        return Pair(AndroidEditor(ime,CallbackHost(callback,BridgeCallback::class.java.getMethod("begin")),access),ime)
     }
     @Test fun languageSwitchFinalizesOnceEvenAfterTheHostEndsComposition() {
         for (hostFinished in listOf(false,true)) for ((keys, expected) in listOf(
