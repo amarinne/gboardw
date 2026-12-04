@@ -110,8 +110,22 @@ dependencies {
     compileOnly("de.robv.android.xposed:api:82")
     testImplementation("junit:junit:4.13.2")
 }
+val verifyPublicTree by tasks.registering(Exec::class) {
+    inputs.file(file("src/test/python/verify_tree.py"))
+    inputs.file(rootProject.file("README.md"))
+    inputs.file(file("build.gradle.kts"))
+    inputs.file(file("src/main/assets/xposed_init"))
+    inputs.file(file("src/test/python/verify_package.py"))
+    commandLine(
+        providers.environmentVariable("PYTHON").orElse("python3").get(),
+        file("src/test/python/verify_tree.py"),
+        rootProject.projectDir,
+    )
+}
+tasks.named("check").configure { dependsOn(verifyPublicTree) }
+
 tasks.withType<Test>().configureEach {
-    dependsOn(buildHostNative)
+    dependsOn(buildHostNative, verifyPublicTree)
     jvmArgs("-Djava.library.path=${hostNativeOutput.get().asFile}", "-Xcheck:jni")
     inputs.file(file("src/test/python/parity.py"))
     doLast {
