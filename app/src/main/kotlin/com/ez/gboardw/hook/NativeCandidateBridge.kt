@@ -15,7 +15,7 @@ import java.util.IdentityHashMap
  * All host handles are discovered via reflection off HostProfile's existing editor & LatinIme
  * handles (zero new DexKit queries, preserving the warm semantic8 cache).
  */
-internal class NativeCandidateBridge private constructor(
+internal class NativeCandidateBridge internal constructor(
     private val editorField: Field,
     val textCandidatesUpdated: Method,
     val appendTextCandidates: Method,
@@ -33,15 +33,26 @@ internal class NativeCandidateBridge private constructor(
     private val recommendationType: Any?,
     private val predictionType: Any?,
 ) {
+    internal data class BoundCandidate(
+        val item: SuggestionItem,
+        val sourceWord: String,
+        val connection: Any?,
+        val caretOffset: Int,
+    )
+
     private var pendingIme: Any? = null
     private var pendingItems: List<SuggestionItem> = emptyList()
+    private var pendingSourceWord: String = ""
+    private var pendingConnection: Any? = null
+    private var pendingCaretOffset: Int = -1
     private var lastPublishedTexts: List<String> = emptyList()
-    private val activeByCandidate = IdentityHashMap<Any, SuggestionItem>()
+    private val activeByCandidate = IdentityHashMap<Any, BoundCandidate>()
+    private val bridgeCallDepth = ThreadLocal<Int>()
 
     @Volatile var isOwningStrip: Boolean = false
         private set
-    @Volatile var isInsideBridgeCall: Boolean = false
-        private set
+    val isInsideBridgeCall: Boolean
+        get() = (bridgeCallDepth.get() ?: 0) > 0
     private var stripShown: Boolean = false
 
     val publishedCount: Int get() = pendingItems.size
@@ -51,29 +62,61 @@ internal class NativeCandidateBridge private constructor(
     fun editorOf(ime: Any?): Any? = if (ime == null) null else runCatching { editorField.get(ime) }.getOrNull()
 
     /**
-     * Takes ownership of Gboard's native candidate strip for an active Vietnamese word.
-     * Deduplicates identical candidate lists to avoid unnecessary strip re-layout/jank.
+     * Takes ownership of Gboard's native candidate strip for an active Vietnamese word,
+     * tagging published candidates with the exact source word and caret context.
+     * Deduplicates identical candidate lists for the same caret context and releases
+     * ownership cleanly if the reflected host update throws.
      */
-    fun publishWord(ime: Any, items: List<SuggestionItem>) {
-        val editor = editorOf(ime) ?: return
-        pendingIme = ime
-        pendingItems = items
-        isOwningStrip = true
+    fun publishWord(
+        ime: Any,
+        items: List<SuggestionItem>,
+        sourceWord: String = "",
+        connection: Any? = null,
+        caretOffset: Int = -1,
+    ) {
+        val editor = editorOf(ime) ?: run {
+            resetOwnershipState()
+            return
+        }
         if (items.isEmpty()) {
+            val wasShown = stripShown
+            pendingIme = ime
+            pendingItems = emptyList()
+            pendingSourceWord = sourceWord
+            pendingConnection = connection
+            pendingCaretOffset = caretOffset
             lastPublishedTexts = emptyList()
             activeByCandidate.clear()
-            if (stripShown) {
+            if (wasShown) {
+                val ok = invokeBridge { textCandidatesUpdated.invoke(editor, false) }
+                if (!ok) {
+                    resetOwnershipState()
+                    return
+                }
                 stripShown = false
-                invokeBridge { textCandidatesUpdated.invoke(editor, false) }
             }
+            isOwningStrip = true
             return
         }
         val texts = items.map { it.text }
-        if (stripShown && texts == lastPublishedTexts) return
-        lastPublishedTexts = texts
+        if (isOwningStrip && stripShown && ime === pendingIme && texts == lastPublishedTexts &&
+            sourceWord == pendingSourceWord && connection === pendingConnection && caretOffset == pendingCaretOffset) {
+            return
+        }
+        pendingIme = ime
+        pendingItems = items
+        pendingSourceWord = sourceWord
+        pendingConnection = connection
+        pendingCaretOffset = caretOffset
         activeByCandidate.clear()
-        stripShown = true
-        invokeBridge { textCandidatesUpdated.invoke(editor, true) }
+        isOwningStrip = true
+        val ok = invokeBridge { textCandidatesUpdated.invoke(editor, true) }
+        if (ok) {
+            lastPublishedTexts = texts
+            stripShown = true
+        } else {
+            resetOwnershipState()
+        }
     }
 
     /**
@@ -81,12 +124,7 @@ internal class NativeCandidateBridge private constructor(
      * next-word prediction (resetInputContext + asyncFetchSuggestions) after a completed word.
      */
     fun handOffToHostNextWord(ime: Any) {
-        isOwningStrip = false
-        pendingIme = null
-        pendingItems = emptyList()
-        lastPublishedTexts = emptyList()
-        activeByCandidate.clear()
-        stripShown = false
+        resetOwnershipState()
         val reset = resetInputContextMethod
         val edits = emptyExternalEdits
         val fetch = asyncFetchSuggestionsMethod
@@ -103,17 +141,12 @@ internal class NativeCandidateBridge private constructor(
 
     /**
      * Releases strip ownership without forcing next-word prediction (e.g., when switching
-     * languages, deactivating, or clearing an empty field).
+     * languages, deactivating, external caret moves, or clearing an empty field).
      */
     fun clear(ime: Any?) {
         val target = ime ?: pendingIme
         val wasShown = stripShown || isOwningStrip
-        isOwningStrip = false
-        pendingItems = emptyList()
-        lastPublishedTexts = emptyList()
-        activeByCandidate.clear()
-        stripShown = false
-        pendingIme = null
+        resetOwnershipState()
         if (wasShown && target != null) {
             val editor = editorOf(target)
             if (editor != null) {
@@ -132,36 +165,51 @@ internal class NativeCandidateBridge private constructor(
         val items = pendingItems
         if (items.isEmpty()) {
             activeByCandidate.clear()
-            return invokeBridge { appendTextCandidates.invoke(editor, emptyList<Any>(), null, false); true }
+            return invokeBridge { appendTextCandidates.invoke(editor, emptyList<Any>(), null, false) }
         }
         val limit = if (maxCount > 0) minOf(maxCount, items.size) else items.size
         val built = ArrayList<Any>(limit)
         activeByCandidate.clear()
+        val srcWord = pendingSourceWord
+        val conn = pendingConnection
+        val caret = pendingCaretOffset
         for (i in 0 until limit) {
             val item = items[i]
             val candidate = buildCandidate(item, i) ?: continue
             built.add(candidate)
-            activeByCandidate[candidate] = item
+            activeByCandidate[candidate] = BoundCandidate(item, srcWord, conn, caret)
         }
         if (built.isEmpty()) return false
         return invokeBridge {
             // Pass highlighted=null so Gboard never auto-commits on Space (zero-autocorrect preserved).
             appendTextCandidates.invoke(editor, built, null, false)
-            true
         }
     }
 
-    fun lookupSelection(candidate: Any?): SuggestionItem? {
+    fun lookupSelection(candidate: Any?): BoundCandidate? {
         if (candidate == null) return null
         return activeByCandidate[candidate]
     }
 
-    private inline fun invokeBridge(block: () -> Any?): Boolean {
-        isInsideBridgeCall = true
+    private fun resetOwnershipState() {
+        isOwningStrip = false
+        stripShown = false
+        pendingIme = null
+        pendingItems = emptyList()
+        pendingSourceWord = ""
+        pendingConnection = null
+        pendingCaretOffset = -1
+        lastPublishedTexts = emptyList()
+        activeByCandidate.clear()
+    }
+
+    private inline fun invokeBridge(block: () -> Unit): Boolean {
+        val prev = bridgeCallDepth.get() ?: 0
+        bridgeCallDepth.set(prev + 1)
         return try {
             runCatching { block(); true }.getOrDefault(false)
         } finally {
-            isInsideBridgeCall = false
+            if (prev <= 0) bridgeCallDepth.remove() else bridgeCallDepth.set(prev)
         }
     }
 

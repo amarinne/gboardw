@@ -285,4 +285,149 @@ class StripAndClipboardTest {
         val picked = NativeCandidateBridge.findDefaultExternalEdits(FakeExternalEdits::class.java)
         assertSame(FakeExternalEdits.NO_ACTION, picked)
     }
+
+    @Test fun staleCandidateRejectedAfterExternalCaretMoveToEarlierWord() {
+        var text = "chào "
+        var caret = text.length
+        val conn = Any()
+        val host = GuardedHost(object : GuardedHost.Editor {
+            override fun read(): GuardedHost.Snapshot = GuardedHost.Snapshot(
+                conn,
+                caret,
+                caret,
+                text.substring(0, caret),
+                text.substring(caret),
+            )
+            override fun begin() {}
+            override fun replace(before: Int, value: String) {
+                text = text.substring(0, caret - before) + value + text.substring(caret)
+                caret = caret - before + value.length
+            }
+        })
+        val composer = WordComposer(host)
+        for (c in "vieet") assertTrue(composer.type(c))
+        assertEquals("chào viêt", text)
+        val publishedWord = composer.activeWord()
+        val publishedConn = host.lastReadConnection()
+        val publishedCaret = host.lastReadCaret()
+        assertEquals("viêt", publishedWord)
+        assertSame(conn, publishedConn)
+        assertEquals(9, publishedCaret)
+
+        // User taps externally to move caret to end of earlier word "chào".
+        caret = 4
+        composer.externalContextChanged()
+        assertEquals("", host.lastBefore())
+        assertEquals(-1, host.lastReadCaret())
+
+        // Even if a stale candidate tap raced, context mismatch rejects it without touching "chào".
+        assertFalse(composer.acceptSuggestion(publishedWord, publishedConn, publishedCaret, "việt", true))
+        assertEquals("chào viêt", text)
+        assertEquals(4, caret)
+    }
+
+    @Test fun inputPolicyDisablesSuggestionsOnNoSuggestionsFlagWhileKeepingTelex() {
+        assertTrue(InputPolicy.supportsField(0x00001))
+        assertTrue(InputPolicy.supportsSuggestions(0x00001))
+        // TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_NO_SUGGESTIONS = 0x80001
+        assertTrue(InputPolicy.supportsField(0x80001))
+        assertFalse(InputPolicy.supportsSuggestions(0x80001))
+    }
+
+    @Suppress("unused")
+    private class FakeCandidate(val text: CharSequence) {
+        class Builder {
+            @JvmField var text: CharSequence = ""
+            fun build(): FakeCandidate = FakeCandidate(text)
+        }
+    }
+
+    @Suppress("unused")
+    private class FakeEditor {
+        var throwOnUpdate = false
+        var updateCalls = 0
+        var appendCalls = 0
+        var onUpdateHook: (() -> Unit)? = null
+        fun textCandidatesUpdated(hasCandidates: Boolean) {
+            updateCalls++
+            onUpdateHook?.invoke()
+            if (throwOnUpdate) throw IllegalStateException("simulated host failure")
+        }
+        fun appendTextCandidates(list: List<*>, highlighted: FakeCandidate?, hasMore: Boolean) {
+            appendCalls++
+        }
+    }
+
+    @Suppress("unused")
+    private class FakeIme(@JvmField val editor: FakeEditor) {
+        fun requestCandidates(max: Int, reset: Boolean) {}
+        fun selectCandidate(c: FakeCandidate, commit: Boolean) {}
+    }
+
+    private fun fakeBridge(): NativeCandidateBridge {
+        val editorField = FakeIme::class.java.getDeclaredField("editor").apply { isAccessible = true }
+        val updated = FakeEditor::class.java.getDeclaredMethod("textCandidatesUpdated", Boolean::class.javaPrimitiveType)
+        val append = FakeEditor::class.java.getDeclaredMethod(
+            "appendTextCandidates", List::class.java, FakeCandidate::class.java, Boolean::class.javaPrimitiveType
+        )
+        val req = FakeIme::class.java.getDeclaredMethod("requestCandidates", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+        val sel = FakeIme::class.java.getDeclaredMethod("selectCandidate", FakeCandidate::class.java, Boolean::class.javaPrimitiveType)
+        val bCtor = FakeCandidate.Builder::class.java.getDeclaredConstructor()
+        val bBuild = FakeCandidate.Builder::class.java.getDeclaredMethod("build")
+        val textField = FakeCandidate.Builder::class.java.getDeclaredField("text")
+        return NativeCandidateBridge(
+            editorField = editorField,
+            textCandidatesUpdated = updated,
+            appendTextCandidates = append,
+            requestCandidatesMethod = req,
+            selectCandidateMethods = listOf(sel),
+            resetInputContextMethod = null,
+            emptyExternalEdits = null,
+            asyncFetchSuggestionsMethod = null,
+            builderCtor = bCtor,
+            builderBuild = bBuild,
+            textField = textField,
+            rankField = null,
+            positionField = null,
+            typeField = null,
+            recommendationType = null,
+            predictionType = null,
+        )
+    }
+
+    @Test fun failedPublishReleasesOwnershipAndAllowsRetryAndBridgeDepthIsThreadLocal() {
+        val editor = FakeEditor()
+        val ime = FakeIme(editor)
+        val bridge = fakeBridge()
+        val items = listOf(SuggestionItem("việt", isNextWord = false))
+
+        // Failure inside textCandidatesUpdated(true) must release ownership and allow retry.
+        editor.throwOnUpdate = true
+        bridge.publishWord(ime, items, sourceWord = "viêt", connection = null, caretOffset = 4)
+        assertFalse(bridge.isOwningStrip)
+        assertEquals(0, bridge.publishedCount)
+        assertFalse(bridge.isInsideBridgeCall)
+
+        // Retry with the same items must run and succeed; nested handleRequestCandidates must keep
+        // isInsideBridgeCall true on this thread while another thread sees false.
+        editor.throwOnUpdate = false
+        var otherThreadSawInside = true
+        var stillInsideAfterNested = false
+        editor.onUpdateHook = {
+            assertTrue(bridge.isInsideBridgeCall)
+            val t = Thread { otherThreadSawInside = bridge.isInsideBridgeCall }
+            t.start()
+            t.join()
+            assertTrue(bridge.handleRequestCandidates(ime, 6))
+            stillInsideAfterNested = bridge.isInsideBridgeCall
+        }
+        bridge.publishWord(ime, items, sourceWord = "viêt", connection = null, caretOffset = 4)
+        assertTrue(bridge.isOwningStrip)
+        assertEquals(1, bridge.publishedCount)
+        assertEquals(2, editor.updateCalls)
+        assertEquals(1, editor.appendCalls)
+        assertFalse(otherThreadSawInside)
+        assertTrue(stillInsideAfterNested)
+        assertFalse(bridge.isInsideBridgeCall)
+    }
 }

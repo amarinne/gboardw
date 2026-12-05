@@ -19,6 +19,8 @@ public final class WordComposer {
         boolean literalToken();
         boolean splitGrapheme();
         boolean contextMatches(String owned);
+        /** Verifies that the editor connection and collapsed caret still match a published candidate. */
+        default boolean matchesCaret(Object expectedConnection, int expectedCaret) { return true; }
         boolean atWordBoundary();
         default void beginEvent() {}
         default void endEvent() {}
@@ -55,26 +57,53 @@ public final class WordComposer {
     }
     /** Replaces the active word with a user-tapped suggestion (never called automatically on Space). */
     public boolean acceptSuggestion(String replacement, boolean appendSpace) {
+        return acceptSuggestion(null, null, -1, replacement, appendSpace);
+    }
+
+    /**
+     * Replaces the active word with a user-tapped suggestion after verifying a fresh match
+     * against the candidate's expected source word, editor connection, and caret offset.
+     */
+    public boolean acceptSuggestion(String expectedWord, Object expectedConnection, int expectedCaret,
+                                    String replacement, boolean appendSpace) {
         if (!isCurrent() || replacement == null || replacement.isEmpty()) return false;
         host.beginEvent();
         try {
+            if (expectedConnection != null && expectedCaret >= 0
+                    && !host.matchesCaret(expectedConnection, expectedCaret)) {
+                return false;
+            }
             String owned = ownedText();
             if (!owned.isEmpty() && !host.contextMatches(owned)) {
                 clear();
                 owned = "";
             }
             if (!midSuffix.isEmpty()) {
+                if (expectedWord != null && !expectedWord.isEmpty() && !expectedWord.equals(committed)) {
+                    return false;
+                }
                 Result r = apply(replacement, "");
                 if (r == Result.APPLIED) clear();
                 return r == Result.APPLIED;
             }
             if (owned.isEmpty()) {
                 WordOffer offer = host.offerSurroundingWord();
-                if (offer != null && offer.suffix().isEmpty() && offer.adopt()) {
-                    committed = owned = offer.text();
+                if (offer != null && offer.suffix().isEmpty()) {
+                    if (expectedWord != null && !expectedWord.isEmpty() && !expectedWord.equals(offer.text())) {
+                        return false;
+                    }
+                    if (offer.adopt()) {
+                        committed = owned = offer.text();
+                    }
+                } else if (expectedWord != null && !expectedWord.isEmpty()) {
+                    return false;
                 }
             }
             int split = trailingWordStart(owned);
+            String currentTail = owned.substring(split);
+            if (expectedWord != null && !expectedWord.isEmpty() && !expectedWord.equals(currentTail)) {
+                return false;
+            }
             String prefix = owned.substring(0, split);
             String nextCommitted = appendSpace ? prefix + replacement + " " : prefix + replacement;
             Result r = apply(nextCommitted, "");

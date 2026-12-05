@@ -190,16 +190,32 @@ class EngineHook : IXposedHookLoadPackage {
         ).also { languagePopup = it }
     }
 
-    private fun handleSuggestionTap(item: SuggestionItem) {
+    private fun handleSuggestionTap(bound: NativeCandidateBridge.BoundCandidate) {
         val active = session ?: return
+        if (!active.suggestionsAllowed) {
+            nativeCandidates?.clear(active.ime)
+            return
+        }
+        val item = bound.item
         val prev = if (item.isNextWord) lastCommittedWord else active.previousWord()
         val appendSpace = !active.isMidWord
-        val ok = runCatching { active.acceptSuggestion(item.text, appendSpace) }.getOrDefault(false)
+        val ok = runCatching {
+            active.acceptSuggestion(
+                replacement = item.text,
+                appendSpace = appendSpace,
+                expectedWord = bound.sourceWord,
+                expectedConnection = bound.connection,
+                expectedCaret = bound.caretOffset,
+            )
+        }.getOrDefault(false)
         if (ok) {
             suggestionsAccepted++
             if (prev.isNotEmpty()) predictor?.recordPair(prev, item.text)
             lastCommittedWord = item.text
             syncStripNow(triggerHostNextWord = appendSpace)
+        } else {
+            // Stale candidate (e.g. caret moved externally): clear strip without mutating text.
+            nativeCandidates?.clear(active.ime)
         }
     }
 
@@ -214,15 +230,25 @@ class EngineHook : IXposedHookLoadPackage {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             refreshStripNow(triggerHostNextWord)
         } else {
-            mainHandler?.post { refreshStripNow(triggerHostNextWord) }
+            val expected = session
+            mainHandler?.post {
+                if (session === expected) refreshStripNow(triggerHostNextWord)
+            }
         }
     }
 
     private fun publishWordCandidates(active: ComposerSession, word: String) {
+        if (!active.suggestionsAllowed) return
         val bridge = nativeCandidates ?: return
         val prev = active.previousWord()
         val suggestions = predictor?.suggest(word, prev, 6) ?: emptyList()
-        bridge.publishWord(active.ime, suggestions)
+        bridge.publishWord(
+            ime = active.ime,
+            items = suggestions,
+            sourceWord = word,
+            connection = active.lastReadConnection,
+            caretOffset = active.lastReadCaret,
+        )
     }
 
     private fun refreshStripNow(triggerHostNextWord: Boolean = false) {
@@ -232,7 +258,8 @@ class EngineHook : IXposedHookLoadPackage {
         }
         val bridge = nativeCandidates ?: return
         val active = session
-        if (active == null || !enabled || lastLanguage != "vi" || active.isLiteralMode || active.isMidWord) {
+        if (active == null || !enabled || lastLanguage != "vi" || !active.suggestionsAllowed ||
+            active.isLiteralMode || active.isMidWord) {
             bridge.clear(active?.ime)
             return
         }
@@ -255,6 +282,16 @@ class EngineHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun reclaimIfCaretOnWord(active: ComposerSession): Boolean {
+        if (session !== active || !enabled || lastLanguage != "vi" || !active.suggestionsAllowed) return false
+        if (active.isLiteralMode || active.isMidWord) return false
+        active.refreshBeforeFromEditor()
+        val word = active.cursorWord()
+        if (word.isEmpty()) return false
+        publishWordCandidates(active, word)
+        return true
+    }
+
     private fun ensureEditorCandidateHooks(ime: Any, bridge: NativeCandidateBridge) {
         val editor = bridge.editorOf(ime) ?: return
         val editorClass = editor.javaClass
@@ -270,7 +307,7 @@ class EngineHook : IXposedHookLoadPackage {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     if (bridge.isInsideBridgeCall) return
                     val active = session ?: return
-                    if (!enabled || lastLanguage != "vi") return
+                    if (!enabled || lastLanguage != "vi" || !active.suggestionsAllowed) return
                     if (param.thisObject !== bridge.editorOf(active.ime)) return
                     if (bridge.isOwningStrip) {
                         // Prevent stock Gboard from flashing the toolbar or pushing async
@@ -280,11 +317,10 @@ class EngineHook : IXposedHookLoadPackage {
                     }
                     val hasCandidates = param.args.getOrNull(0) == true
                     if (hasCandidates && (SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
-                        active.refreshBeforeFromEditor()
-                        val word = active.cursorWord()
-                        if (word.isNotEmpty() && !active.isLiteralMode && !active.isMidWord) {
-                            param.result = null
-                            publishWordCandidates(active, word)
+                        if (Looper.myLooper() == Looper.getMainLooper()) {
+                            if (reclaimIfCaretOnWord(active)) param.result = null
+                        } else {
+                            mainHandler?.post { reclaimIfCaretOnWord(active) }
                         }
                     }
                 }
@@ -299,17 +335,21 @@ class EngineHook : IXposedHookLoadPackage {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     if (bridge.isInsideBridgeCall) return
                     val active = session ?: return
-                    if (!enabled || lastLanguage != "vi") return
+                    if (!enabled || lastLanguage != "vi" || !active.suggestionsAllowed) return
                     if (param.thisObject !== bridge.editorOf(active.ime)) return
                     if (bridge.isOwningStrip) {
                         param.result = null
                         return
                     }
                     if ((SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
-                        val word = active.cursorWord()
-                        if (word.isNotEmpty() && !active.isLiteralMode && !active.isMidWord) {
-                            param.result = null
-                            publishWordCandidates(active, word)
+                        if (Looper.myLooper() == Looper.getMainLooper()) {
+                            val word = active.cursorWord()
+                            if (word.isNotEmpty() && !active.isLiteralMode && !active.isMidWord) {
+                                param.result = null
+                                publishWordCandidates(active, word)
+                            }
+                        } else {
+                            mainHandler?.post { reclaimIfCaretOnWord(active) }
                         }
                     }
                 }
@@ -486,11 +526,15 @@ class EngineHook : IXposedHookLoadPackage {
                         mainHandler?.post { stripBar?.clearLanguageLoading() }
                         val editor = param.args[0] as EditorInfo
                         if (enabled && lang == "vi" && imeId == configuredIme && InputPolicy.supportsField(editor.inputType)) {
-                            nativeCandidates?.let { ensureEditorCandidateHooks(param.thisObject, it) }
+                            val suggestionsAllowed = InputPolicy.supportsSuggestions(editor.inputType)
+                            if (suggestionsAllowed) {
+                                nativeCandidates?.let { ensureEditorCandidateHooks(param.thisObject, it) }
+                            }
                             session = ComposerSession(
                                 ime = param.thisObject,
                                 manager = requireNotNull(managerField.get(param.thisObject)),
                                 access = access,
+                                suggestionsAllowed = suggestionsAllowed,
                                 onStateChange = { syncStripNow(triggerHostNextWord = false) },
                                 onWordCommitted = { prev, word ->
                                     lastCommittedWord = word
@@ -499,6 +543,10 @@ class EngineHook : IXposedHookLoadPackage {
                                 onSpaceCommitted = { syncStripNow(triggerHostNextWord = true) },
                                 onSuggestionUndone = { prev ->
                                     lastCommittedWord = prev
+                                },
+                                onExternalContextChanged = {
+                                    lastCommittedWord = ""
+                                    nativeCandidates?.clear(param.thisObject)
                                 },
                             ) { callback ->
                                 GuardedHost(AndroidEditor(param.thisObject, callback, access))
@@ -528,7 +576,7 @@ class EngineHook : IXposedHookLoadPackage {
                 }
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val current = session ?: return
-                    if (current.ime !== param.thisObject || param.hasThrowable()) return
+                    if (current.ime !== param.thisObject || param.hasThrowable() || !current.suggestionsAllowed) return
                     if (runCatching { current.isBackspacePress(param.args[0]) }.getOrDefault(false) &&
                         current.currentWord.isEmpty()) {
                         current.refreshBeforeFromEditor()
@@ -623,7 +671,7 @@ class EngineHook : IXposedHookLoadPackage {
                     hooks += XposedBridge.hookMethod(bridge.requestCandidatesMethod, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             val active = session ?: return
-                            if (active.ime !== param.thisObject) return
+                            if (active.ime !== param.thisObject || !active.suggestionsAllowed) return
                             val maxCount = (param.args.getOrNull(0) as? Int) ?: 6
                             if (runCatching { bridge.handleRequestCandidates(param.thisObject, maxCount) }.getOrDefault(false)) {
                                 param.result = null
@@ -634,9 +682,9 @@ class EngineHook : IXposedHookLoadPackage {
                         hooks += XposedBridge.hookMethod(selectMethod, object : XC_MethodHook() {
                             override fun beforeHookedMethod(param: MethodHookParam) {
                                 val active = session ?: return
-                                if (active.ime !== param.thisObject) return
-                                val item = bridge.lookupSelection(param.args.getOrNull(0))
-                                if (item == null) {
+                                if (active.ime !== param.thisObject || !active.suggestionsAllowed) return
+                                val bound = bridge.lookupSelection(param.args.getOrNull(0))
+                                if (bound == null) {
                                     // User tapped a stock Gboard candidate (e.g., Delight5 next-word prediction).
                                     if (param.args.getOrNull(1) == true) {
                                         lastHostCandidateTapMs = SystemClock.uptimeMillis()
@@ -645,7 +693,7 @@ class EngineHook : IXposedHookLoadPackage {
                                 }
                                 param.result = null
                                 if (param.args.getOrNull(1) == true) {
-                                    runCatching { handleSuggestionTap(item) }
+                                    runCatching { handleSuggestionTap(bound) }
                                 }
                             }
                         })

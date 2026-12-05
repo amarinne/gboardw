@@ -26,11 +26,15 @@ public final class GuardedHost implements WordComposer.Host {
     private Snapshot cachedSnapshot;
     private boolean hasCachedSnapshot;
     private String lastBeforeText = "";
+    private Object lastReadConnection;
+    private int lastReadCaret = -1;
     private int readCount, writeCount, beginCount, adoptionCount;
     private long readNanos;
 
     public GuardedHost(Editor editor) { this.editor = editor; }
     public String lastBefore() { return lastBeforeText; }
+    public Object lastReadConnection() { return lastReadConnection; }
+    public int lastReadCaret() { return lastReadCaret; }
     /** Refreshes {@link #lastBefore()} directly from the editor after a host-handled edit. */
     public String peekBefore() {
         try {
@@ -38,6 +42,16 @@ public final class GuardedHost implements WordComposer.Host {
             return s != null && s.before() != null ? s.before() : "";
         } catch (RuntimeException | LinkageError ignored) {
             return lastBeforeText;
+        }
+    }
+    @Override
+    public boolean matchesCaret(Object expectedConnection, int expectedCaret) {
+        if (expectedConnection == null || expectedCaret < 0) return true;
+        try {
+            Snapshot s = readSnapshot();
+            return usable(s) && s.connection() == expectedConnection && s.start() == expectedCaret;
+        } catch (RuntimeException | LinkageError ignored) {
+            return false;
         }
     }
     public int reads() { return readCount; }
@@ -58,6 +72,13 @@ public final class GuardedHost implements WordComposer.Host {
         readNanos += System.nanoTime() - startNs;
         readCount++;
         if (s != null && s.before() != null) lastBeforeText = s.before();
+        if (usable(s)) {
+            lastReadConnection = s.connection();
+            lastReadCaret = s.start();
+        } else {
+            lastReadConnection = null;
+            lastReadCaret = -1;
+        }
         if (eventDepth > 0) {
             cachedSnapshot = s;
             hasCachedSnapshot = true;
@@ -65,7 +86,16 @@ public final class GuardedHost implements WordComposer.Host {
         return s;
     }
 
-    public void forget() { connection = null; anchor = -1; left = right = ""; begun = false; invalidateSnapshot(); }
+    public void forget() {
+        connection = null;
+        anchor = -1;
+        left = right = "";
+        begun = false;
+        lastBeforeText = "";
+        lastReadConnection = null;
+        lastReadCaret = -1;
+        invalidateSnapshot();
+    }
 
     public void trimPrefix(int count, String trimmed) {
         if (anchor < 0 || count <= 0) return;
