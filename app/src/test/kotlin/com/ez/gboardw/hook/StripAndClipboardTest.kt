@@ -114,6 +114,61 @@ class StripAndClipboardTest {
         assertEquals("", ComposerSession.extractPreviousWord("xin chào. ", ""))
     }
 
+    @Test fun backspaceAfterSuggestionTapSwapsBackToOriginalWordAndResumesEditing() {
+        class SimpleEditor : GuardedHost.Editor {
+            var text = ""
+            var cursor = 0
+            val conn = Any()
+            override fun read() = GuardedHost.Snapshot(
+                conn, cursor, cursor,
+                text.substring(maxOf(0, cursor - GuardedHost.BEFORE_LENGTH), cursor),
+                text.substring(cursor, minOf(text.length, cursor + GuardedHost.CONTEXT_LENGTH))
+            )
+            override fun begin() {}
+            override fun replace(before: Int, value: String) {
+                val start = cursor - before
+                text = text.substring(0, start) + value + text.substring(cursor)
+                cursor = start + value.length
+            }
+        }
+
+        val editor = SimpleEditor()
+        val host = GuardedHost(editor)
+        val composer = WordComposer(host)
+
+        // Type "viêt", tap suggestion "việt" -> "việt ", then immediately Backspace -> swaps back to "viêt"!
+        "vieet".forEach { composer.type(it) }
+        assertEquals("viêt", editor.text)
+        assertTrue(composer.acceptSuggestion("việt", true))
+        assertEquals("việt ", editor.text)
+
+        assertTrue(composer.undoSuggestion("việt ", "viêt"))
+        assertEquals("viêt", editor.text)
+        assertEquals("viêt", composer.activeWord())
+
+        // Live Telex editing resumes immediately on the restored word ("viêt" + 's' -> "viết").
+        assertTrue(composer.type('s'))
+        assertEquals("viết", editor.text)
+
+        // Next-word suggestion undo ("viết " + tap "Nam" -> "viết Nam ", Backspace -> "viết ").
+        assertTrue(composer.type(' '))
+        assertTrue(composer.acceptSuggestion("Nam", true))
+        assertEquals("viết Nam ", editor.text)
+        assertTrue(composer.undoSuggestion("Nam ", ""))
+        assertEquals("viết ", editor.text)
+        assertEquals("", composer.activeWord())
+
+        // Backspacing a trailing space after an undone next-word hands space-delete to stock,
+        // and the next backspace adopts the word touching the caret for immediate candidate output.
+        assertFalse(composer.type('\b'))
+        editor.replace(1, "") // stock deletes trailing space -> "viết"
+        assertEquals("viết", editor.text)
+        assertTrue(composer.type('\b'))
+        assertEquals("viế", editor.text)
+        assertEquals("viế", composer.activeWord())
+        assertEquals("viế", ComposerSession.extractCursorWord(host.lastBefore()))
+    }
+
     @Test fun nativeAutoPasteDismissPolicyPreservesChipOnPasteAndTimeout() {
         assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(0))  // text paste click
         assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(1))  // image paste click
@@ -195,5 +250,26 @@ class StripAndClipboardTest {
         assertEquals(2, LanguagePopupMenu.gridColumns(4))
         assertEquals(3, LanguagePopupMenu.gridColumns(5))
         assertEquals(3, LanguagePopupMenu.gridColumns(6))
+    }
+
+    @Test fun peekBeforeSwapsCursorWordAfterStockSpaceDelete() {
+        var text = "việt "
+        val conn = Any()
+        val host = GuardedHost(object : GuardedHost.Editor {
+            override fun read(): GuardedHost.Snapshot = GuardedHost.Snapshot(conn, text.length, text.length, text, "")
+            override fun begin() {}
+            override fun replace(before: Int, value: String) {
+                text = text.dropLast(before) + value
+            }
+        })
+        assertEquals("việt ", host.peekBefore())
+        assertEquals("", ComposerSession.extractCursorWord(host.lastBefore()))
+        assertEquals("việt", ComposerSession.extractPreviousWord(host.lastBefore(), ""))
+
+        // Stock Gboard deletes the trailing space; peeking refreshes cursorWord to "việt".
+        text = "việt"
+        assertEquals("việt", host.peekBefore())
+        assertEquals("việt", ComposerSession.extractCursorWord(host.lastBefore()))
+        assertEquals("", ComposerSession.extractPreviousWord(host.lastBefore(), "việt"))
     }
 }

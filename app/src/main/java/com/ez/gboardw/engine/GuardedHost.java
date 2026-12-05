@@ -31,6 +31,15 @@ public final class GuardedHost implements WordComposer.Host {
 
     public GuardedHost(Editor editor) { this.editor = editor; }
     public String lastBefore() { return lastBeforeText; }
+    /** Refreshes {@link #lastBefore()} directly from the editor after a host-handled edit. */
+    public String peekBefore() {
+        try {
+            Snapshot s = readSnapshot();
+            return s != null && s.before() != null ? s.before() : "";
+        } catch (RuntimeException | LinkageError ignored) {
+            return lastBeforeText;
+        }
+    }
     public int reads() { return readCount; }
     public int writes() { return writeCount; }
     public int begins() { return beginCount; }
