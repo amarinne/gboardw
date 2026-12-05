@@ -7,17 +7,23 @@ import java.lang.reflect.Modifier
 import java.util.IdentityHashMap
 
 /**
- * Bridges Vietnamese suggestions directly into Gboard's own native candidate strip
+ * Bridges Vietnamese mid-word suggestions directly into Gboard's own native candidate strip
  * (IImeDelegate.textCandidatesUpdated + appendTextCandidates + LatinIme.requestCandidates /
- * selectTextCandidate) using pure reflection off HostProfile's discovered editor & LatinIme.
- * Zero custom suggestion-strip overlay views are created.
+ * selectTextCandidate) and hands post-Space next-word prediction back to Gboard's Delight5
+ * engine (LatinIme.resetInputContext + asyncFetchSuggestions).
+ *
+ * All host handles are discovered via reflection off HostProfile's existing editor & LatinIme
+ * handles (zero new DexKit queries, preserving the warm semantic8 cache).
  */
 internal class NativeCandidateBridge private constructor(
     private val editorField: Field,
-    private val textCandidatesUpdated: Method,
-    private val appendTextCandidates: Method,
+    val textCandidatesUpdated: Method,
+    val appendTextCandidates: Method,
     val requestCandidatesMethod: Method,
     val selectCandidateMethods: List<Method>,
+    private val resetInputContextMethod: Method?,
+    private val emptyExternalEdits: Any?,
+    private val asyncFetchSuggestionsMethod: Method?,
     private val builderCtor: Constructor<*>,
     private val builderBuild: Method,
     private val textField: Field,
@@ -29,41 +35,105 @@ internal class NativeCandidateBridge private constructor(
 ) {
     private var pendingIme: Any? = null
     private var pendingItems: List<SuggestionItem> = emptyList()
+    private var lastPublishedTexts: List<String> = emptyList()
     private val activeByCandidate = IdentityHashMap<Any, SuggestionItem>()
 
-    val publishedCount: Int get() = pendingItems.size
+    @Volatile var isOwningStrip: Boolean = false
+        private set
+    @Volatile var isInsideBridgeCall: Boolean = false
+        private set
+    private var stripShown: Boolean = false
 
-    fun publish(ime: Any, items: List<SuggestionItem>) {
-        val editor = runCatching { editorField.get(ime) }.getOrNull() ?: return
+    val publishedCount: Int get() = pendingItems.size
+    val hostNextWordHooked: Boolean
+        get() = resetInputContextMethod != null && emptyExternalEdits != null && asyncFetchSuggestionsMethod != null
+
+    fun editorOf(ime: Any?): Any? = if (ime == null) null else runCatching { editorField.get(ime) }.getOrNull()
+
+    /**
+     * Takes ownership of Gboard's native candidate strip for an active Vietnamese word.
+     * Deduplicates identical candidate lists to avoid unnecessary strip re-layout/jank.
+     */
+    fun publishWord(ime: Any, items: List<SuggestionItem>) {
+        val editor = editorOf(ime) ?: return
         pendingIme = ime
         pendingItems = items
+        isOwningStrip = true
+        if (items.isEmpty()) {
+            lastPublishedTexts = emptyList()
+            activeByCandidate.clear()
+            if (stripShown) {
+                stripShown = false
+                invokeBridge { textCandidatesUpdated.invoke(editor, false) }
+            }
+            return
+        }
+        val texts = items.map { it.text }
+        if (stripShown && texts == lastPublishedTexts) return
+        lastPublishedTexts = texts
         activeByCandidate.clear()
-        runCatching {
-            textCandidatesUpdated.invoke(editor, items.isNotEmpty())
+        stripShown = true
+        invokeBridge { textCandidatesUpdated.invoke(editor, true) }
+    }
+
+    /**
+     * Releases strip ownership back to Gboard and triggers Delight5's native Vietnamese
+     * next-word prediction (resetInputContext + asyncFetchSuggestions) after a completed word.
+     */
+    fun handOffToHostNextWord(ime: Any) {
+        isOwningStrip = false
+        pendingIme = null
+        pendingItems = emptyList()
+        lastPublishedTexts = emptyList()
+        activeByCandidate.clear()
+        stripShown = false
+        val reset = resetInputContextMethod
+        val edits = emptyExternalEdits
+        val fetch = asyncFetchSuggestionsMethod
+        if (reset != null && edits != null && fetch != null) {
+            runCatching {
+                reset.invoke(ime, true, edits, 6)
+                fetch.invoke(ime, true, 0L, false)
+            }
+        } else {
+            val editor = editorOf(ime) ?: return
+            invokeBridge { textCandidatesUpdated.invoke(editor, false) }
         }
     }
 
+    /**
+     * Releases strip ownership without forcing next-word prediction (e.g., when switching
+     * languages, deactivating, or clearing an empty field).
+     */
     fun clear(ime: Any?) {
         val target = ime ?: pendingIme
+        val wasShown = stripShown || isOwningStrip
+        isOwningStrip = false
         pendingItems = emptyList()
+        lastPublishedTexts = emptyList()
         activeByCandidate.clear()
-        if (target != null) {
-            val editor = runCatching { editorField.get(target) }.getOrNull()
+        stripShown = false
+        pendingIme = null
+        if (wasShown && target != null) {
+            val editor = editorOf(target)
             if (editor != null) {
-                runCatching { textCandidatesUpdated.invoke(editor, false) }
+                invokeBridge { textCandidatesUpdated.invoke(editor, false) }
             }
         }
-        pendingIme = null
     }
 
     /**
      * Called from hooked LatinIme.requestCandidates(maxCount, ...).
-     * Returns true when we served our pending VN candidates (caller suppresses stock handler).
+     * Returns true when we own the strip (caller suppresses stock Delight5 candidate fetch).
      */
     fun handleRequestCandidates(ime: Any, maxCount: Int): Boolean {
+        if (!isOwningStrip || ime !== pendingIme) return false
+        val editor = editorOf(ime) ?: return false
         val items = pendingItems
-        if (ime !== pendingIme || items.isEmpty()) return false
-        val editor = runCatching { editorField.get(ime) }.getOrNull() ?: return false
+        if (items.isEmpty()) {
+            activeByCandidate.clear()
+            return invokeBridge { appendTextCandidates.invoke(editor, emptyList<Any>(), null, false); true }
+        }
         val limit = if (maxCount > 0) minOf(maxCount, items.size) else items.size
         val built = ArrayList<Any>(limit)
         activeByCandidate.clear()
@@ -74,16 +144,25 @@ internal class NativeCandidateBridge private constructor(
             activeByCandidate[candidate] = item
         }
         if (built.isEmpty()) return false
-        return runCatching {
+        return invokeBridge {
             // Pass highlighted=null so Gboard never auto-commits on Space (zero-autocorrect preserved).
             appendTextCandidates.invoke(editor, built, null, false)
             true
-        }.getOrDefault(false)
+        }
     }
 
     fun lookupSelection(candidate: Any?): SuggestionItem? {
         if (candidate == null) return null
         return activeByCandidate[candidate]
+    }
+
+    private inline fun invokeBridge(block: () -> Any?): Boolean {
+        isInsideBridgeCall = true
+        return try {
+            runCatching { block(); true }.getOrDefault(false)
+        } finally {
+            isInsideBridgeCall = false
+        }
     }
 
     private fun buildCandidate(item: SuggestionItem, index: Int): Any? = runCatching {
@@ -136,6 +215,26 @@ internal class NativeCandidateBridge private constructor(
             }.onEach { it.isAccessible = true }
             require(selectMethods.isNotEmpty())
 
+            // Unique LatinIme.resetInputContext(boolean, ExternalEditsInfo, int) -> SurroundingText
+            val resetInputContext = latinClass.declaredMethods.singleOrNull {
+                !Modifier.isStatic(it.modifiers) && it.returnType != Void.TYPE && !it.returnType.isPrimitive &&
+                    it.parameterCount == 3 &&
+                    it.parameterTypes[0] == Boolean::class.javaPrimitiveType &&
+                    !it.parameterTypes[1].isPrimitive &&
+                    it.parameterTypes[2] == Int::class.javaPrimitiveType
+            }?.apply { isAccessible = true }
+
+            val emptyExternalEdits = resetInputContext?.let { findDefaultExternalEdits(it.parameterTypes[1]) }
+
+            // Unique LatinIme.asyncFetchSuggestions(boolean, long, boolean) -> void
+            val asyncFetchSuggestions = latinClass.declaredMethods.singleOrNull {
+                !Modifier.isStatic(it.modifiers) && it.returnType == Void.TYPE &&
+                    it.parameterCount == 3 &&
+                    it.parameterTypes[0] == Boolean::class.javaPrimitiveType &&
+                    it.parameterTypes[1] == Long::class.javaPrimitiveType &&
+                    it.parameterTypes[2] == Boolean::class.javaPrimitiveType
+            }?.apply { isAccessible = true }
+
             val builderClass = candidateClass.declaredConstructors.single { it.parameterCount == 1 }.parameterTypes[0]
             val builderCtor = builderClass.getDeclaredConstructor().apply { isAccessible = true }
             val builderBuild = builderClass.declaredMethods.single {
@@ -183,6 +282,9 @@ internal class NativeCandidateBridge private constructor(
                 appendTextCandidates = appendText,
                 requestCandidatesMethod = requestCandidates,
                 selectCandidateMethods = selectMethods,
+                resetInputContextMethod = resetInputContext,
+                emptyExternalEdits = emptyExternalEdits,
+                asyncFetchSuggestionsMethod = asyncFetchSuggestions,
                 builderCtor = builderCtor,
                 builderBuild = builderBuild,
                 textField = textField,
@@ -193,5 +295,23 @@ internal class NativeCandidateBridge private constructor(
                 predictionType = predType,
             )
         }.getOrNull()
+
+        internal fun findDefaultExternalEdits(editsClass: Class<*>): Any? {
+            val staticSelfFields = editsClass.declaredFields.filter {
+                Modifier.isStatic(it.modifiers) && it.type == editsClass
+            }.onEach { it.isAccessible = true }
+            if (staticSelfFields.isEmpty()) return null
+            val intFields = editsClass.declaredFields.filter {
+                !Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType
+            }.onEach { it.isAccessible = true }
+            // Prefer the default NO_ACTION constant (action == 1) over RESET/OTHER constants (e.g. 5).
+            for (field in staticSelfFields) {
+                val value = runCatching { field.get(null) }.getOrNull() ?: continue
+                if (intFields.any { runCatching { it.getInt(value) == 1 }.getOrDefault(false) }) {
+                    return value
+                }
+            }
+            return runCatching { staticSelfFields.first().get(null) }.getOrNull()
+        }
     }
 }
