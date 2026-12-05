@@ -25,7 +25,6 @@ internal class SuggestionStripBar {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var hostViewRef: WeakReference<FrameLayout>? = null
     private var headerHolderRef: WeakReference<ViewGroup>? = null
-    private var bodyHolderRef: WeakReference<ViewGroup>? = null
     private var loadingTrack: FrameLayout? = null
     private var loadingThumb: View? = null
     private var loadingAnimator: ObjectAnimator? = null
@@ -33,15 +32,7 @@ internal class SuggestionStripBar {
 
     private var idsResolved = false
     private var headerId = 0
-    private var bodyId = 0
     private var lastAttachReason = "unattached"
-
-    private val bodyHierarchyListener = object : ViewGroup.OnHierarchyChangeListener {
-        override fun onChildViewAdded(parent: View?, child: View?) {
-            if (loadingActive) clearLanguageLoading()
-        }
-        override fun onChildViewRemoved(parent: View?, child: View?) {}
-    }
 
     private val loadingTimeoutRunnable = Runnable { clearLanguageLoading() }
 
@@ -66,13 +57,8 @@ internal class SuggestionStripBar {
             lastAttachReason = "no_frame:${headerHolder.parent?.javaClass?.simpleName}"
             return false
         }
-        val bodyHolder = findBodyHolder(root, headerHolder)
 
         if (hostViewRef?.get() === baseArea && headerHolderRef?.get() === headerHolder && loadingTrack?.parent === baseArea) {
-            if (bodyHolder != null && bodyHolderRef?.get() !== bodyHolder) {
-                bodyHolderRef?.get()?.setOnHierarchyChangeListener(null)
-                bodyHolderRef = WeakReference(bodyHolder)
-            }
             return true
         }
 
@@ -88,7 +74,6 @@ internal class SuggestionStripBar {
 
         hostViewRef = WeakReference(baseArea)
         headerHolderRef = WeakReference(headerHolder)
-        bodyHolderRef = bodyHolder?.let(::WeakReference)
         loadingTrack = track
         lastAttachReason = "ok"
         return true
@@ -100,7 +85,6 @@ internal class SuggestionStripBar {
         (track?.parent as? ViewGroup)?.removeView(track)
         hostViewRef = null
         headerHolderRef = null
-        bodyHolderRef = null
         loadingTrack = null
         loadingThumb = null
     }
@@ -132,7 +116,6 @@ internal class SuggestionStripBar {
         loadingActive = true
         track.visibility = View.VISIBLE
         track.bringToFront()
-        bodyHolderRef?.get()?.setOnHierarchyChangeListener(bodyHierarchyListener)
 
         loadingAnimator?.cancel()
         loadingAnimator = ObjectAnimator.ofFloat(
@@ -152,7 +135,6 @@ internal class SuggestionStripBar {
         if (!loadingActive && loadingAnimator == null) return
         loadingActive = false
         mainHandler.removeCallbacks(loadingTimeoutRunnable)
-        bodyHolderRef?.get()?.setOnHierarchyChangeListener(null)
         loadingAnimator?.cancel()
         loadingAnimator = null
         loadingTrack?.visibility = View.GONE
@@ -173,7 +155,6 @@ internal class SuggestionStripBar {
         idsResolved = true
         val res = ctx.resources
         headerId = res.getIdentifier("keyboard_header_view_holder", "id", EngineHook.TARGET)
-        bodyId = res.getIdentifier("keyboard_body_view_holder", "id", EngineHook.TARGET)
     }
 
     private fun findHeaderHolder(root: View): ViewGroup? {
@@ -182,32 +163,15 @@ internal class SuggestionStripBar {
             if (byId != null) return byId
         }
         val base = root.findViewWithTag<View>(".keyboard-base-area") as? ViewGroup
-        if (base != null) return findKeyboardViewHolder(base, exclude = null)
-        return findKeyboardViewHolder(root, exclude = null)
+        if (base != null) return findKeyboardViewHolder(base)
+        return findKeyboardViewHolder(root)
     }
 
-    private fun findBodyHolder(root: View, headerHolder: ViewGroup): ViewGroup? {
-        if (bodyId != 0) {
-            val byId = root.findViewById<View>(bodyId) as? ViewGroup
-            if (byId != null && byId !== headerHolder) return byId
-        }
-        val parent = headerHolder.parent as? ViewGroup
-        if (parent != null) {
-            for (i in 0 until parent.childCount) {
-                val child = parent.getChildAt(i) as? ViewGroup ?: continue
-                if (child !== headerHolder && child.javaClass.simpleName == "KeyboardViewHolder") {
-                    return child
-                }
-            }
-        }
-        return findKeyboardViewHolder(root, exclude = headerHolder)
-    }
-
-    private fun findKeyboardViewHolder(node: View, exclude: View?): ViewGroup? {
+    private fun findKeyboardViewHolder(node: View): ViewGroup? {
         if (node is ViewGroup) {
-            if (node !== exclude && node.javaClass.simpleName == "KeyboardViewHolder") return node
+            if (node.javaClass.simpleName == "KeyboardViewHolder") return node
             for (i in 0 until node.childCount) {
-                val found = findKeyboardViewHolder(node.getChildAt(i), exclude)
+                val found = findKeyboardViewHolder(node.getChildAt(i))
                 if (found != null) return found
             }
         }

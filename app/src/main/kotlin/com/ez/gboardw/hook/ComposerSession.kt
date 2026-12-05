@@ -7,10 +7,12 @@ import java.lang.reflect.Proxy
 
 /** One active LatinIme field; all calls run on the host event thread. */
 internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
+    val suggestionsAllowed: Boolean = true,
     private val onStateChange: (() -> Unit)? = null,
     private val onWordCommitted: ((prevWord: String, word: String) -> Unit)? = null,
     private val onSpaceCommitted: (() -> Unit)? = null,
     private val onSuggestionUndone: ((prevWord: String) -> Unit)? = null,
+    private val onExternalContextChanged: (() -> Unit)? = null,
     private val hostFactory: (CallbackHost) -> WordComposer.Host) {
     private val activeField = access.field("active")
     private val callbackField = access.field("callback")
@@ -50,6 +52,8 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     val begins get() = (host as? GuardedHost)?.begins() ?: 0
     val adoptions get() = (host as? GuardedHost)?.adoptions() ?: 0
     val readNanos get() = (host as? GuardedHost)?.readNanos() ?: 0L
+    val lastReadConnection get() = (host as? GuardedHost)?.lastReadConnection()
+    val lastReadCaret get() = (host as? GuardedHost)?.lastReadCaret() ?: -1
     fun previousWord(): String = extractPreviousWord((host as? GuardedHost)?.lastBefore() ?: "", cursorWord())
     private val callback = callbackField.get(manager)
     private val composerType = activeField.type
@@ -104,7 +108,11 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                     if (activeField.get(manager) === receiver) {
                         guarded { retire(receiver) }
                     }
-                    onStateChange?.invoke()
+                    if (onExternalContextChanged != null) {
+                        onExternalContextChanged.invoke()
+                    } else {
+                        onStateChange?.invoke()
+                    }
                 }
                 null
             }
@@ -337,14 +345,26 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
         composer = WordComposer(host)
     }
 
-    fun acceptSuggestion(replacement: String, appendSpace: Boolean): Boolean = guarded {
+    fun acceptSuggestion(
+        replacement: String,
+        appendSpace: Boolean,
+        expectedWord: String? = null,
+        expectedConnection: Any? = null,
+        expectedCaret: Int = -1,
+    ): Boolean = guarded {
         if (closed) return@guarded false
         clearInterestCache()
         ensureComposer()
         val activeComposer = composer ?: return@guarded false
-        val original = cursorWord()
+        val original = expectedWord?.takeIf { it.isNotEmpty() } ?: cursorWord()
         val prevBefore = previousWord()
-        val applied = activeComposer.acceptSuggestion(replacement, appendSpace)
+        val applied = activeComposer.acceptSuggestion(
+            expectedWord,
+            expectedConnection,
+            expectedCaret,
+            replacement,
+            appendSpace,
+        )
         if (applied) {
             undoRecord = UndoRecord(
                 originalWord = original,
@@ -360,7 +380,6 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                 runCatching { activeComposer.close() }
                 fail(error)
             }
-            onStateChange?.invoke()
         }
         applied
     }

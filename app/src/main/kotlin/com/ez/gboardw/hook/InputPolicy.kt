@@ -5,6 +5,8 @@ internal object InputPolicy {
     private const val SHORTCUT_META_MASK = 28672 or 50 or 458752
     private const val SHIFT_META_MASK = 1 or 64 or 128
     private const val CAPS_LOCK_META_MASK = 1048576
+    // InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS = 0x80000
+    private const val FLAG_NO_SUGGESTIONS = 0x80000
 
     fun isNonInsertingControl(code: Int): Boolean = code == 59 || code == 60 || code == 115
 
@@ -15,6 +17,10 @@ internal object InputPolicy {
             else -> true
         }
     }
+
+    /** True when the field allows both Telex composition and candidate/next-word suggestions. */
+    fun supportsSuggestions(inputType: Int): Boolean =
+        supportsField(inputType) && (inputType and FLAG_NO_SUGGESTIONS) == 0
 
     fun key(physical: Boolean, modifiers: Int, actions: List<Pair<Int, Any?>>): Char? {
         if (actions.size != 1) return null
