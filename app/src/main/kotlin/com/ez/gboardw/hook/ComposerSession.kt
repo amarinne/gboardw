@@ -9,6 +9,7 @@ import java.lang.reflect.Proxy
 internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     private val onStateChange: (() -> Unit)? = null,
     private val onWordCommitted: ((prevWord: String, word: String) -> Unit)? = null,
+    private val onSpaceCommitted: (() -> Unit)? = null,
     private val onSuggestionUndone: ((prevWord: String) -> Unit)? = null,
     private val hostFactory: (CallbackHost) -> WordComposer.Host) {
     private val activeField = access.field("active")
@@ -289,7 +290,8 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                     val hasHistory = activeComposer.hasHistory()
                     if (handled) {
                         executions++
-                        if (decision == Decision.SEPARATOR && key == ' ' && wordBefore.isNotEmpty()) {
+                        val committedSpace = decision == Decision.SEPARATOR && key == ' ' && wordBefore.isNotEmpty()
+                        if (committedSpace) {
                             val committedWord = previousWord()
                             if (committedWord.isNotEmpty() && prevBefore.isNotEmpty()) {
                                 onWordCommitted?.invoke(prevBefore, committedWord)
@@ -302,7 +304,11 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                             runCatching { activeComposer.close() }
                             fail(error)
                         }
-                        onStateChange?.invoke()
+                        if (committedSpace && onSpaceCommitted != null) {
+                            onSpaceCommitted.invoke()
+                        } else {
+                            onStateChange?.invoke()
+                        }
                     } else if (!hasHistory && isOurs()) {
                         runCatching { retire(proxy) }
                         onStateChange?.invoke()

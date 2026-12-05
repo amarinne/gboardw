@@ -272,4 +272,17 @@ class StripAndClipboardTest {
         assertEquals("việt", ComposerSession.extractCursorWord(host.lastBefore()))
         assertEquals("", ComposerSession.extractPreviousWord(host.lastBefore(), "việt"))
     }
+
+    @Suppress("unused")
+    private class FakeExternalEdits(val action: Int) {
+        companion object {
+            @JvmField val RESET = FakeExternalEdits(5)
+            @JvmField val NO_ACTION = FakeExternalEdits(1)
+        }
+    }
+
+    @Test fun findDefaultExternalEditsPicksActionOneConstant() {
+        val picked = NativeCandidateBridge.findDefaultExternalEdits(FakeExternalEdits::class.java)
+        assertSame(FakeExternalEdits.NO_ACTION, picked)
+    }
 }

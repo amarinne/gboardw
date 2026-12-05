@@ -26,8 +26,8 @@ with zipfile.ZipFile(apk) as z:
 manifest = E.fromstring(inspect('manifest','print'))
 ns = '{http://schemas.android.com/apk/res/android}'
 assert manifest.attrib['package'] == 'com.ez.gboardw'
-assert manifest.attrib[ns+'versionCode'] == '19'
-assert manifest.attrib[ns+'versionName'] == '0.8.0'
+assert manifest.attrib[ns+'versionCode'] == '20'
+assert manifest.attrib[ns+'versionName'] == '0.8.1'
 app = manifest.find('application')
 metadata = {n.attrib[ns+'name']:n.attrib.get(ns+'value',n.attrib.get(ns+'resource')) for n in app.findall('meta-data')}
 assert metadata['xposedmodule'] == 'true' and metadata['xposedminversion'] == '93' and 'xposedscope' in metadata
@@ -38,7 +38,7 @@ assert not any(name.startswith('org.junit.') for name in classes), 'Test API was
 assert 'com.ez.gboardw.hook.EngineHook' in classes
 assert 'com.ez.gboardw.engine.NativeEngine' in classes
 output.write_text(json.dumps({'apk_sha256':hashlib.file_digest(apk.open('rb'),'sha256').hexdigest(),
-    'package':'com.ez.gboardw','version':'0.8.0','version_code':19,'entrypoint':'com.ez.gboardw.hook.EngineHook',
+    'package':'com.ez.gboardw','version':'0.8.1','version_code':20,'entrypoint':'com.ez.gboardw.hook.EngineHook',
     'native_libraries':libraries,'xposed_metadata':metadata,'xposed_api_bundled':False,
     'test_api_bundled':False,'installed':False},indent=2)+'\n')
 print('APK entrypoint, metadata, both native ABIs, and compile-only API separation verified')

@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -55,6 +56,9 @@ class EngineHook : IXposedHookLoadPackage {
     @Volatile private var clipsPasted = 0
     @Volatile private var nativePasteHooked = false
     @Volatile private var nativeCandidates: NativeCandidateBridge? = null
+    @Volatile private var editorCandidatesHooked = false
+    private val hookedEditorClasses = HashSet<Class<*>>()
+    @Volatile private var lastHostCandidateTapMs = 0L
     private var directory: File? = null
     private var imsRef: WeakReference<InputMethodService>? = null
     private var lastInputViewRef: WeakReference<View>? = null
@@ -195,7 +199,7 @@ class EngineHook : IXposedHookLoadPackage {
             suggestionsAccepted++
             if (prev.isNotEmpty()) predictor?.recordPair(prev, item.text)
             lastCommittedWord = item.text
-            scheduleStripRefresh()
+            syncStripNow(triggerHostNextWord = appendSpace)
         }
     }
 
@@ -206,7 +210,22 @@ class EngineHook : IXposedHookLoadPackage {
         handler.post(stripRefreshRunnable)
     }
 
-    private fun refreshStripNow() {
+    private fun syncStripNow(triggerHostNextWord: Boolean = false) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            refreshStripNow(triggerHostNextWord)
+        } else {
+            mainHandler?.post { refreshStripNow(triggerHostNextWord) }
+        }
+    }
+
+    private fun publishWordCandidates(active: ComposerSession, word: String) {
+        val bridge = nativeCandidates ?: return
+        val prev = active.previousWord()
+        val suggestions = predictor?.suggest(word, prev, 6) ?: emptyList()
+        bridge.publishWord(active.ime, suggestions)
+    }
+
+    private fun refreshStripNow(triggerHostNextWord: Boolean = false) {
         val bar = ensureStripBar()
         if (bar.needsAttach()) {
             runCatching { tryAttachStrip(imsRef?.get(), lastInputViewRef?.get()) }
@@ -218,11 +237,85 @@ class EngineHook : IXposedHookLoadPackage {
             return
         }
         val word = active.cursorWord()
-        val prev = active.previousWord().ifEmpty { if (word.isEmpty()) lastCommittedWord else "" }
-        val suggestions = if (word.isNotEmpty() || prev.isNotEmpty()) {
-            predictor?.suggest(word, prev, 6) ?: emptyList()
-        } else emptyList()
-        bridge.publish(active.ime, suggestions)
+        if (word.isNotEmpty()) {
+            publishWordCandidates(active, word)
+        } else if (triggerHostNextWord) {
+            // Word finished with Space or candidate tap: hand strip back to Gboard's own
+            // Delight5 Vietnamese neural engine for real next-word predictions.
+            bridge.handOffToHostNextWord(active.ime)
+        } else if (bridge.isOwningStrip) {
+            // Caret no longer touches a word (e.g., deleted word back to empty or space):
+            // if a preceding word exists across a space, let Gboard predict next words; else clear.
+            if (active.previousWord().isNotEmpty()) {
+                bridge.handOffToHostNextWord(active.ime)
+            } else {
+                lastCommittedWord = ""
+                bridge.clear(active.ime)
+            }
+        }
+    }
+
+    private fun ensureEditorCandidateHooks(ime: Any, bridge: NativeCandidateBridge) {
+        val editor = bridge.editorOf(ime) ?: return
+        val editorClass = editor.javaClass
+        synchronized(hookedEditorClasses) {
+            if (!hookedEditorClasses.add(editorClass)) return
+        }
+        runCatching {
+            val updatedMethod = editorClass.getMethod(
+                bridge.textCandidatesUpdated.name,
+                Boolean::class.javaPrimitiveType,
+            )
+            XposedBridge.hookMethod(updatedMethod, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (bridge.isInsideBridgeCall) return
+                    val active = session ?: return
+                    if (!enabled || lastLanguage != "vi") return
+                    if (param.thisObject !== bridge.editorOf(active.ime)) return
+                    if (bridge.isOwningStrip) {
+                        // Prevent stock Gboard from flashing the toolbar or pushing async
+                        // Backspace candidates while GboardW owns the active Vietnamese word.
+                        param.result = null
+                        return
+                    }
+                    val hasCandidates = param.args.getOrNull(0) == true
+                    if (hasCandidates && (SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
+                        active.refreshBeforeFromEditor()
+                        val word = active.cursorWord()
+                        if (word.isNotEmpty() && !active.isLiteralMode && !active.isMidWord) {
+                            param.result = null
+                            publishWordCandidates(active, word)
+                        }
+                    }
+                }
+            })
+            val appendMethod = editorClass.getMethod(
+                bridge.appendTextCandidates.name,
+                List::class.java,
+                bridge.appendTextCandidates.parameterTypes[1],
+                Boolean::class.javaPrimitiveType,
+            )
+            XposedBridge.hookMethod(appendMethod, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (bridge.isInsideBridgeCall) return
+                    val active = session ?: return
+                    if (!enabled || lastLanguage != "vi") return
+                    if (param.thisObject !== bridge.editorOf(active.ime)) return
+                    if (bridge.isOwningStrip) {
+                        param.result = null
+                        return
+                    }
+                    if ((SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
+                        val word = active.cursorWord()
+                        if (word.isNotEmpty() && !active.isLiteralMode && !active.isMidWord) {
+                            param.result = null
+                            publishWordCandidates(active, word)
+                        }
+                    }
+                }
+            })
+            editorCandidatesHooked = true
+        }
     }
 
     private fun prewarmNativeIndex() {
@@ -303,6 +396,8 @@ class EngineHook : IXposedHookLoadPackage {
                         .put("clips_pasted", clipsPasted)
                         .put("native_paste_hooked", nativePasteHooked)
                         .put("native_candidates_hooked", nativeCandidates != null)
+                        .put("editor_candidates_hooked", editorCandidatesHooked)
+                        .put("host_next_word_hooked", nativeCandidates?.hostNextWordHooked ?: false)
                         .put("native_candidates_count", nativeCandidates?.publishedCount ?: 0)
                         .put("langs", languageSwitcher?.count() ?: 0)
                         .put("strip_state", stripBar?.debugState() ?: "uninitialized").toString()
@@ -391,15 +486,17 @@ class EngineHook : IXposedHookLoadPackage {
                         mainHandler?.post { stripBar?.clearLanguageLoading() }
                         val editor = param.args[0] as EditorInfo
                         if (enabled && lang == "vi" && imeId == configuredIme && InputPolicy.supportsField(editor.inputType)) {
+                            nativeCandidates?.let { ensureEditorCandidateHooks(param.thisObject, it) }
                             session = ComposerSession(
                                 ime = param.thisObject,
                                 manager = requireNotNull(managerField.get(param.thisObject)),
                                 access = access,
-                                onStateChange = { scheduleStripRefresh() },
+                                onStateChange = { syncStripNow(triggerHostNextWord = false) },
                                 onWordCommitted = { prev, word ->
                                     lastCommittedWord = word
                                     predictor?.recordPair(prev, word)
                                 },
+                                onSpaceCommitted = { syncStripNow(triggerHostNextWord = true) },
                                 onSuggestionUndone = { prev ->
                                     lastCommittedWord = prev
                                 },
@@ -423,6 +520,9 @@ class EngineHook : IXposedHookLoadPackage {
                     val current = session ?: return
                     if (current.ime !== param.thisObject) return
                     runCatching {
+                        if (current.isBackspacePress(param.args[0])) {
+                            lastHostCandidateTapMs = 0L
+                        }
                         if (current.beforeHostHandle(param.args[0])) param.result = true
                     }.onFailure { failSession(it) }
                 }
@@ -431,12 +531,13 @@ class EngineHook : IXposedHookLoadPackage {
                     if (current.ime !== param.thisObject || param.hasThrowable()) return
                     if (runCatching { current.isBackspacePress(param.args[0]) }.getOrDefault(false) &&
                         current.currentWord.isEmpty()) {
-                        mainHandler?.post {
-                            if (session === current && current.currentWord.isEmpty()) {
-                                current.refreshBeforeFromEditor()
-                                if (current.previousWord().isEmpty()) lastCommittedWord = ""
-                                refreshStripNow()
-                            }
+                        current.refreshBeforeFromEditor()
+                        val word = current.cursorWord()
+                        if (word.isNotEmpty() && !current.isLiteralMode && !current.isMidWord) {
+                            publishWordCandidates(current, word)
+                        } else if (current.previousWord().isEmpty()) {
+                            lastCommittedWord = ""
+                            nativeCandidates?.clear(current.ime)
                         }
                     }
                 }
@@ -534,7 +635,14 @@ class EngineHook : IXposedHookLoadPackage {
                             override fun beforeHookedMethod(param: MethodHookParam) {
                                 val active = session ?: return
                                 if (active.ime !== param.thisObject) return
-                                val item = bridge.lookupSelection(param.args.getOrNull(0)) ?: return
+                                val item = bridge.lookupSelection(param.args.getOrNull(0))
+                                if (item == null) {
+                                    // User tapped a stock Gboard candidate (e.g., Delight5 next-word prediction).
+                                    if (param.args.getOrNull(1) == true) {
+                                        lastHostCandidateTapMs = SystemClock.uptimeMillis()
+                                    }
+                                    return
+                                }
                                 param.result = null
                                 if (param.args.getOrNull(1) == true) {
                                     runCatching { handleSuggestionTap(item) }
