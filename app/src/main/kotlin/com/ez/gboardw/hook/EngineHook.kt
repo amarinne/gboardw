@@ -54,6 +54,7 @@ class EngineHook : IXposedHookLoadPackage {
     @Volatile private var suggestionsAccepted = 0
     @Volatile private var clipsPasted = 0
     @Volatile private var nativePasteHooked = false
+    @Volatile private var nativeCandidates: NativeCandidateBridge? = null
     private var directory: File? = null
     private var imsRef: WeakReference<InputMethodService>? = null
     private var lastInputViewRef: WeakReference<View>? = null
@@ -109,7 +110,6 @@ class EngineHook : IXposedHookLoadPackage {
                         imsRef = WeakReference(ims)
                         runCatching {
                             tryAttachStrip(ims, lastInputViewRef?.get())
-                            stripBar?.refreshThemeAndBounds()
                             scheduleStripRefresh()
                         }
                     }
@@ -125,7 +125,6 @@ class EngineHook : IXposedHookLoadPackage {
                         imsRef = WeakReference(ims)
                         runCatching {
                             tryAttachStrip(ims, lastInputViewRef?.get())
-                            stripBar?.refreshThemeAndBounds()
                             scheduleStripRefresh()
                         }
                     }
@@ -167,9 +166,7 @@ class EngineHook : IXposedHookLoadPackage {
 
     private fun ensureStripBar(): SuggestionStripBar {
         stripBar?.let { return it }
-        return SuggestionStripBar(
-            onSuggestionTap = { item -> handleSuggestionTap(item) },
-        ).also { stripBar = it }
+        return SuggestionStripBar().also { stripBar = it }
     }
 
     private fun ensureLanguagePopup(): LanguagePopupMenu {
@@ -214,17 +211,18 @@ class EngineHook : IXposedHookLoadPackage {
         if (bar.needsAttach()) {
             runCatching { tryAttachStrip(imsRef?.get(), lastInputViewRef?.get()) }
         }
+        val bridge = nativeCandidates ?: return
         val active = session
-        val suggestions = if (active != null && enabled && lastLanguage == "vi" && !active.isLiteralMode && !active.isMidWord) {
-            val word = active.currentWord
-            val prev = active.previousWord().ifEmpty { if (word.isEmpty()) lastCommittedWord else "" }
-            if (word.isNotEmpty() || prev.isNotEmpty()) {
-                predictor?.suggest(word, prev, 6) ?: emptyList()
-            } else emptyList()
-        } else {
-            emptyList()
+        if (active == null || !enabled || lastLanguage != "vi" || active.isLiteralMode || active.isMidWord) {
+            bridge.clear(active?.ime)
+            return
         }
-        runCatching { bar.update(suggestions) }
+        val word = active.cursorWord()
+        val prev = active.previousWord().ifEmpty { if (word.isEmpty()) lastCommittedWord else "" }
+        val suggestions = if (word.isNotEmpty() || prev.isNotEmpty()) {
+            predictor?.suggest(word, prev, 6) ?: emptyList()
+        } else emptyList()
+        bridge.publish(active.ime, suggestions)
     }
 
     private fun prewarmNativeIndex() {
@@ -304,6 +302,8 @@ class EngineHook : IXposedHookLoadPackage {
                         .put("suggestions_accepted", suggestionsAccepted)
                         .put("clips_pasted", clipsPasted)
                         .put("native_paste_hooked", nativePasteHooked)
+                        .put("native_candidates_hooked", nativeCandidates != null)
+                        .put("native_candidates_count", nativeCandidates?.publishedCount ?: 0)
                         .put("langs", languageSwitcher?.count() ?: 0)
                         .put("strip_state", stripBar?.debugState() ?: "uninitialized").toString()
                 }
@@ -400,6 +400,9 @@ class EngineHook : IXposedHookLoadPackage {
                                     lastCommittedWord = word
                                     predictor?.recordPair(prev, word)
                                 },
+                                onSuggestionUndone = { prev ->
+                                    lastCommittedWord = prev
+                                },
                             ) { callback ->
                                 GuardedHost(AndroidEditor(param.thisObject, callback, access))
                             }
@@ -422,6 +425,20 @@ class EngineHook : IXposedHookLoadPackage {
                     runCatching {
                         if (current.beforeHostHandle(param.args[0])) param.result = true
                     }.onFailure { failSession(it) }
+                }
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val current = session ?: return
+                    if (current.ime !== param.thisObject || param.hasThrowable()) return
+                    if (runCatching { current.isBackspacePress(param.args[0]) }.getOrDefault(false) &&
+                        current.currentWord.isEmpty()) {
+                        mainHandler?.post {
+                            if (session === current && current.currentWord.isEmpty()) {
+                                current.refreshBeforeFromEditor()
+                                if (current.previousWord().isEmpty()) lastCommittedWord = ""
+                                refreshStripNow()
+                            }
+                        }
+                    }
                 }
             })
             hooks += XposedBridge.hookMethod(access.method("accept"), object : XC_MethodHook() {
@@ -498,6 +515,35 @@ class EngineHook : IXposedHookLoadPackage {
                     nativePasteHooked = true
                 }
             }
+            runCatching {
+                val bridge = NativeCandidateBridge.from(access)
+                if (bridge != null) {
+                    nativeCandidates = bridge
+                    hooks += XposedBridge.hookMethod(bridge.requestCandidatesMethod, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val active = session ?: return
+                            if (active.ime !== param.thisObject) return
+                            val maxCount = (param.args.getOrNull(0) as? Int) ?: 6
+                            if (runCatching { bridge.handleRequestCandidates(param.thisObject, maxCount) }.getOrDefault(false)) {
+                                param.result = null
+                            }
+                        }
+                    })
+                    bridge.selectCandidateMethods.forEach { selectMethod ->
+                        hooks += XposedBridge.hookMethod(selectMethod, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                val active = session ?: return
+                                if (active.ime !== param.thisObject) return
+                                val item = bridge.lookupSelection(param.args.getOrNull(0)) ?: return
+                                param.result = null
+                                if (param.args.getOrNull(1) == true) {
+                                    runCatching { handleSuggestionTap(item) }
+                                }
+                            }
+                        })
+                    }
+                }
+            }
             resolution = if (synchronous) "installed" else "installed_reactivate_field"
             log("hooks installed ($resolution); configured=$enabled")
         } catch (error: Throwable) {
@@ -525,6 +571,7 @@ class EngineHook : IXposedHookLoadPackage {
         finally {
             current.abandon()
             lastCommittedWord = ""
+            nativeCandidates?.clear(current.ime)
             predictor?.flushAsync()
             scheduleStripRefresh()
         }

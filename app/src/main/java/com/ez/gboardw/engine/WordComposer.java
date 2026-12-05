@@ -87,6 +87,39 @@ public final class WordComposer {
             host.endEvent();
         }
     }
+
+    /**
+     * Reverts an immediately preceding suggestion tap when the user presses Backspace,
+     * swapping back to the original typed word and restoring live composition/candidates.
+     */
+    public boolean undoSuggestion(String insertedText, String originalWord) {
+        if (!isCurrent() || insertedText == null || insertedText.isEmpty()) return false;
+        host.beginEvent();
+        try {
+            String owned = ownedText();
+            if (!owned.isEmpty() && !host.contextMatches(owned)) {
+                clear();
+                owned = "";
+            }
+            if (!owned.endsWith(insertedText)) return false;
+            String prefix = owned.substring(0, owned.length() - insertedText.length());
+            String next = (originalWord == null || originalWord.isEmpty()) ? prefix : prefix + originalWord;
+            int split = trailingWordStart(next);
+            Result r = apply(next.substring(0, split), next.substring(split));
+            if (r != Result.APPLIED) return r == Result.FAILED;
+            if (next.isEmpty()) {
+                clear();
+            } else if (pending.isEmpty()) {
+                imported = false;
+                NativeEngine.reset(owner);
+            } else {
+                imported = NativeEngine.importWord(owner, pending);
+            }
+            return true;
+        } finally {
+            host.endEvent();
+        }
+    }
     public boolean wantsKey(char key) {
         if (!isCurrent()) return false;
         if (!committed.isEmpty() || !pending.isEmpty() || bypassToken || letter(key)) return true;

@@ -9,6 +9,7 @@ import java.lang.reflect.Proxy
 internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     private val onStateChange: (() -> Unit)? = null,
     private val onWordCommitted: ((prevWord: String, word: String) -> Unit)? = null,
+    private val onSuggestionUndone: ((prevWord: String) -> Unit)? = null,
     private val hostFactory: (CallbackHost) -> WordComposer.Host) {
     private val activeField = access.field("active")
     private val callbackField = access.field("callback")
@@ -35,6 +36,11 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     val preeditActive get() = composer?.hasPending() == true
     val historyRetained get() = composer?.hasHistory() == true
     val currentWord get() = composer?.activeWord() ?: ""
+    fun cursorWord(): String {
+        val active = currentWord
+        if (active.isNotEmpty()) return active
+        return extractCursorWord((host as? GuardedHost)?.lastBefore() ?: "")
+    }
     val isMidWord get() = composer?.isMidWord() == true
     val isLiteralMode get() = composer?.isLiteralMode() == true
     val editorStatus get() = (host as? GuardedHost)?.status() ?: "idle"
@@ -43,7 +49,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     val begins get() = (host as? GuardedHost)?.begins() ?: 0
     val adoptions get() = (host as? GuardedHost)?.adoptions() ?: 0
     val readNanos get() = (host as? GuardedHost)?.readNanos() ?: 0L
-    fun previousWord(): String = extractPreviousWord((host as? GuardedHost)?.lastBefore() ?: "", currentWord)
+    fun previousWord(): String = extractPreviousWord((host as? GuardedHost)?.lastBefore() ?: "", cursorWord())
     private val callback = callbackField.get(manager)
     private val composerType = activeField.type
     private var depth = 0
@@ -57,6 +63,13 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     @Volatile var dispatchNanos = 0L; private set
     @Volatile var maxDispatchNanos = 0L; private set
 
+    private data class UndoRecord(
+        val originalWord: String,
+        val insertedText: String,
+        val prevWordBeforeTap: String,
+    )
+
+    private var undoRecord: UndoRecord? = null
     private var lastEvent: Any? = null
     private var lastIsPress = false
     private var lastDecision = Decision.NON_INSERTING
@@ -84,6 +97,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
             method == composerContextMethod -> {
                 if (depth == 0 && ownChangeMethod.invoke(null, args!![0]) != true) {
                     clearInterestCache()
+                    undoRecord = null
                     externalClears++
                     composer?.externalContextChanged()
                     if (activeField.get(manager) === receiver) {
@@ -103,6 +117,14 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     fun isPress(event: Any): Boolean {
         classify(event)
         return lastIsPress
+    }
+    fun isBackspacePress(event: Any): Boolean {
+        classify(event)
+        return lastIsPress && lastKey == '\b'
+    }
+    fun refreshBeforeFromEditor() {
+        if (closed) return
+        (host as? GuardedHost)?.peekBefore()
     }
     fun isOurs(): Boolean = activeField.get(manager) === proxy
     fun maySelect(): Boolean = activeField.get(manager) == null
@@ -163,6 +185,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
             // Swipe-down alternates go through Gboard's decoder, which can replace preedit.
             Decision.HOST_INSERTION -> guarded {
                 clearInterestCache()
+                undoRecord = null
                 val failed = composer!!.handoffInsertion() == WordComposer.Result.FAILED
                 if (isOurs()) retire(proxy)
                 onStateChange?.invoke()
@@ -171,6 +194,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
             // LatinIme handles unsupported actions before it reaches its composer manager.
             Decision.BOUNDARY -> guarded {
                 clearInterestCache()
+                undoRecord = null
                 val failed = composer!!.finishWord() == WordComposer.Result.FAILED
                 if (isOurs()) retire(proxy)
                 onStateChange?.invoke()
@@ -242,6 +266,23 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                     val key = lastKey ?: return@guarded false
                     ensureComposer()
                     val activeComposer = composer!!
+                    val pendingUndo = undoRecord
+                    undoRecord = null
+                    if (key == '\b' && pendingUndo != null &&
+                        activeComposer.undoSuggestion(pendingUndo.insertedText, pendingUndo.originalWord)) {
+                        executions++
+                        val hasHistory = activeComposer.hasHistory()
+                        try {
+                            if (hasHistory && maySelect()) select()
+                            else if (!hasHistory && isOurs()) retire(proxy)
+                        } catch (error: Throwable) {
+                            runCatching { activeComposer.close() }
+                            fail(error)
+                        }
+                        onSuggestionUndone?.invoke(pendingUndo.prevWordBeforeTap)
+                        onStateChange?.invoke()
+                        return@guarded true
+                    }
                     val wordBefore = if (decision == Decision.SEPARATOR) activeComposer.activeWord() else ""
                     val prevBefore = if (wordBefore.isNotEmpty()) previousWord() else ""
                     val handled = activeComposer.type(key)
@@ -295,8 +336,15 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
         clearInterestCache()
         ensureComposer()
         val activeComposer = composer ?: return@guarded false
+        val original = cursorWord()
+        val prevBefore = previousWord()
         val applied = activeComposer.acceptSuggestion(replacement, appendSpace)
         if (applied) {
+            undoRecord = UndoRecord(
+                originalWord = original,
+                insertedText = if (appendSpace) "$replacement " else replacement,
+                prevWordBeforeTap = prevBefore,
+            )
             executions++
             val hasHistory = activeComposer.hasHistory()
             try {
@@ -314,6 +362,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     fun beforeExternalPaste() {
         if (closed) return
         clearInterestCache()
+        undoRecord = null
         guarded {
             composer?.finishWord()
             if (isOurs()) runCatching { retire(proxy) }
@@ -324,6 +373,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     fun finish() {
         closed = true
         clearInterestCache()
+        undoRecord = null
         guarded {
             if (isOurs() || maySelect()) composer?.close() else composer?.abandon()
             // Stock deactivation must not process the same composing state through our proxy again.
@@ -335,12 +385,25 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     fun abandon() {
         closed = true
         clearInterestCache()
+        undoRecord = null
         try { composer?.abandon() }
         finally { if (isOurs()) activeField.set(manager, null) }
         onStateChange?.invoke()
     }
 
     companion object {
+        internal fun extractCursorWord(beforeText: String): String {
+            if (beforeText.isEmpty()) return ""
+            var start = beforeText.length
+            while (start > 0) {
+                val cp = beforeText.codePointBefore(start)
+                if (!Character.isLetter(cp) && Character.getType(cp) != Character.NON_SPACING_MARK.toInt()
+                    && Character.getType(cp) != Character.COMBINING_SPACING_MARK.toInt()) break
+                start -= Character.charCount(cp)
+            }
+            return if (start < beforeText.length) beforeText.substring(start) else ""
+        }
+
         internal fun extractPreviousWord(beforeText: String, activeWord: String): String {
             if (beforeText.isEmpty()) return ""
             var end = beforeText.length
