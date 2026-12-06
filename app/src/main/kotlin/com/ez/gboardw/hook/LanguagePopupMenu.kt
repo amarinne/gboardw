@@ -32,12 +32,14 @@ import kotlin.math.abs
 internal class LanguagePopupMenu(
     private val switcherProvider: () -> LanguageSwitcher?,
     private val activeLanguageProvider: () -> String,
-    private val onSwitching: (LanguageOption?) -> Unit,
+    private val onSwitching: (LanguageOption) -> Unit,
     private val onSwitched: () -> Unit,
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private var globeIdsResolved = false
     private var globeIds = IntArray(0)
+    private var cachedRootRef: WeakReference<View>? = null
+    private var cachedGlobeRef: WeakReference<View>? = null
 
     private var armedViewRef: WeakReference<View>? = null
     private var armedGlobeRef: WeakReference<View>? = null
@@ -111,8 +113,15 @@ internal class LanguagePopupMenu(
                 }
                 return false
             }
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                if (!popupActiveFromHold) {
+                    // Multi-touch rollover while typing fast must never arm a globe long-press.
+                    cancelArm()
+                    return false
+                }
+                return true
+            }
             MotionEvent.ACTION_UP -> {
-                val wasShortTap = longPressArmed
                 cancelArm()
                 if (popupActiveFromHold) {
                     popupActiveFromHold = false
@@ -120,26 +129,15 @@ internal class LanguagePopupMenu(
                     if (idx in currentOptions.indices && draggedOutOfGlobe) {
                         val chosen = currentOptions[idx]
                         dismiss()
-                        performSwitch(chosen)
+                        // Defer switching until after dispatchTouchEvent unwinds so Gboard's
+                        // view hierarchy and touch state machine are never torn down re-entrantly.
+                        handler.post { performSwitch(chosen) }
                     } else if (draggedOutOfGlobe) {
                         // Released outside any cell after dragging -> cancel.
                         dismiss()
                     }
                     // If released without dragging off the globe key, keep popup open in tap mode.
                     return true
-                }
-                if (wasShortTap) {
-                    val switcher = switcherProvider()
-                    if (switcher != null && switcher.canQuickSwitchNext) {
-                        // Bypass Gboard's 300-500ms globe_key_ignore_time_interval throttle after typing
-                        // by invoking InputMethodEntryManager.switchToNextInputMethodEntry directly.
-                        sendSyntheticCancel(softKeyboardView)
-                        onSwitching(null)
-                        if (switcher.switchToNext()) {
-                            onSwitched()
-                            return true
-                        }
-                    }
                 }
                 return false
             }
@@ -369,6 +367,22 @@ internal class LanguagePopupMenu(
     }
 
     private fun findTouchedGlobeKey(root: View, x: Float, y: Float): View? {
+        // Fast bottom-row guard: normal letter rows never contain the globe key, avoiding
+        // full SoftKeyboardView tree traversals on every typing ACTION_DOWN.
+        val h = root.height
+        if (h > 0 && y < h * 0.55f) return null
+        val cachedRoot = cachedRootRef?.get()
+        val cachedGlobe = cachedGlobeRef?.get()
+        if (cachedRoot === root && cachedGlobe != null && cachedGlobe.isAttachedToWindow) {
+            if (cachedGlobe.isShown && cachedGlobe.width > 0 && cachedGlobe.height > 0) {
+                val left = leftInAncestor(cachedGlobe, root)
+                val top = topInAncestor(cachedGlobe, root)
+                if (left != null && top != null) {
+                    return if (x >= left && x <= left + cachedGlobe.width &&
+                        y >= top && y <= top + cachedGlobe.height) cachedGlobe else null
+                }
+            }
+        }
         resolveGlobeIds(root.context)
         for (id in globeIds) {
             if (id == 0) continue
@@ -376,6 +390,8 @@ internal class LanguagePopupMenu(
             if (!v.isShown || v.width <= 0 || v.height <= 0) continue
             val left = leftInAncestor(v, root) ?: continue
             val top = topInAncestor(v, root) ?: continue
+            cachedRootRef = WeakReference(root)
+            cachedGlobeRef = WeakReference(v)
             if (x >= left && x <= left + v.width && y >= top && y <= top + v.height) {
                 return v
             }

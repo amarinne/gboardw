@@ -52,7 +52,7 @@ public final class NativeEngine {
         return new Edit(packed.charAt(0), packed.substring(1));
     }
 
-    public static synchronized String[] suggest(String currentWord, int maxResults) {
+    public static String[] suggest(String currentWord, int maxResults) {
         if (currentWord == null || currentWord.isEmpty() || maxResults <= 0) return new String[0];
         String nfc = Normalizer.isNormalized(currentWord, Normalizer.Form.NFC)
             ? currentWord : Normalizer.normalize(currentWord, Normalizer.Form.NFC);

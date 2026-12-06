@@ -529,4 +529,23 @@ class ComposerSessionTest {
         for (c in "aays ") assertTrue(dispatch(session,manager,key(c)))
         assertEquals("safe ấy ",manager.callback.text())
     }
+    @Test fun backspaceAfterManualSuggestionTapDeletesTrailingSpaceInsteadOfReverting() {
+        val (session, manager) = fixture()
+        for (c in "viet") assertTrue(dispatch(session, manager, key(c)))
+        assertEquals("viet", manager.callback.text())
+        assertTrue(session.acceptSuggestion("việt", appendSpace = true, expectedWord = "viet"))
+        assertEquals("việt ", manager.callback.text())
+        assertTrue(dispatch(session, manager, key('\b')))
+        assertEquals("việt", manager.callback.text())
+        assertEquals("việt", session.currentWord)
+    }
+    @Test fun globeKeyBoundaryReleasesEnglishGuestWordBeforeSwitch() {
+        val (session, manager) = fixture()
+        for (c in "visibly") assertTrue(dispatch(session, manager, key(c)))
+        assertEquals("víibly", manager.callback.text())
+        val globeEvent = FakeEvent(FakeKind.PRESS, arrayOf(FakeAction(-10011, null)))
+        assertFalse(session.beforeHostHandle(globeEvent))
+        assertEquals("visibly", manager.callback.text())
+        assertNull(manager.active)
+    }
 }

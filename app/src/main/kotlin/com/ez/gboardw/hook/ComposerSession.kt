@@ -356,8 +356,6 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
         clearInterestCache()
         ensureComposer()
         val activeComposer = composer ?: return@guarded false
-        val original = expectedWord?.takeIf { it.isNotEmpty() } ?: cursorWord()
-        val prevBefore = previousWord()
         val applied = activeComposer.acceptSuggestion(
             expectedWord,
             expectedConnection,
@@ -366,11 +364,9 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
             appendSpace,
         )
         if (applied) {
-            undoRecord = UndoRecord(
-                originalWord = original,
-                insertedText = if (appendSpace) "$replacement " else replacement,
-                prevWordBeforeTap = prevBefore,
-            )
+            // Manual candidate taps are intentional choices: Backspace must delete the trailing
+            // space and let the user edit the chosen word rather than reverting to the prior typo.
+            undoRecord = null
             executions++
             val hasHistory = activeComposer.hasHistory()
             try {

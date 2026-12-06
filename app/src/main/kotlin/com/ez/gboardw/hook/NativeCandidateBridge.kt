@@ -62,6 +62,25 @@ internal class NativeCandidateBridge internal constructor(
     fun editorOf(ime: Any?): Any? = if (ime == null) null else runCatching { editorField.get(ime) }.getOrNull()
 
     /**
+     * Lightweight (<1us) synchronous ownership claim called during keystroke dispatch and before
+     * stock Backspace so off-main Delight5 callbacks cannot leak while the deferred strip update
+     * is queued for the next frame. Keeps any currently pending items for the same IME intact so
+     * the strip never flashes blank between keystrokes.
+     */
+    fun claimStripForWord(ime: Any) {
+        if (pendingIme !== ime) {
+            pendingIme = ime
+            pendingItems = emptyList()
+            pendingSourceWord = ""
+            pendingConnection = null
+            pendingCaretOffset = -1
+            lastPublishedTexts = emptyList()
+            activeByCandidate.clear()
+        }
+        isOwningStrip = true
+    }
+
+    /**
      * Takes ownership of Gboard's native candidate strip for an active Vietnamese word,
      * tagging published candidates with the exact source word and caret context.
      * Deduplicates identical candidate lists for the same caret context and releases

@@ -13,7 +13,10 @@ internal object HostProfile {
         "composerPending", "composerOverride", "ownChange", "eventKind", "press", "actions", "modifiers",
         "physical", "code", "payload", "editor", "replaceText", "surroundingText", "snapshotBefore", "snapshotSelected",
         "snapshotAfter", "snapshotOffset")
-    val optionalRoles = setOf("setCurrentEntry", "enabledEntries", "autoPasteExpired", "autoPasteDismiss")
+    val optionalRoles = setOf(
+        "setCurrentEntry", "enabledEntries", "autoPasteExpired", "autoPasteDismiss",
+        "keyThrottlerInit", "keyThrottlerInterval",
+    )
     val rolesHash: String by lazy { sha256(roles.sorted().joinToString(",").toByteArray()) }
     private val IME_ID_REGEX = Regex("(?:[,{]\\s*)stringId=([^,}]+)")
 

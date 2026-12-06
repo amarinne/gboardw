@@ -431,28 +431,61 @@ class StripAndClipboardTest {
         assertFalse(bridge.isInsideBridgeCall)
     }
 
-    @Test fun languageSwitcherQuickSwitchNextInvokesManagerDirectlyWithGlobeReason() {
-        val mgr = Any()
-        var calledAllowOther: Boolean? = null
-        var calledReason: Any? = null
-        val switcher = LanguageSwitcher(
-            setCurrentEntry = { _, _, _ -> },
-            switchToNextEntry = { m, allowOther, reason ->
-                assertSame(mgr, m)
-                calledAllowOther = allowOther
-                calledReason = reason
-                true
-            },
-            fetchEnabledEntries = { listOf("en", "vi") },
-            fetchManager = { mgr },
-            fetchCurrentEntry = { "vi" },
-            fetchLocale = { Locale.forLanguageTag(it as String) },
-            switchReason = "LANGUAGE_PICKER",
-            globeKeyReason = "GLOBE_KEY",
-        )
-        assertTrue(switcher.canQuickSwitchNext)
-        assertTrue(switcher.switchToNext())
-        assertEquals(false, calledAllowOther)
-        assertEquals("GLOBE_KEY", calledReason)
+    private class FakeOtherConfig {
+        @JvmField var ratio: Float = 1.0f
+        companion object {
+            @JvmField val DEFAULT = FakeOtherConfig()
+        }
+    }
+
+    private class FakeDecoderConfig {
+        @JvmField var threshold: Float = 0.8f
+        @JvmField var globeIgnoreMs: Float = 500.0f
+        @JvmField var scale: Float = 1.0f
+        companion object {
+            @JvmField val DEFAULT = FakeDecoderConfig()
+        }
+    }
+
+    private class FakeLatinIme {
+        companion object {
+            @JvmStatic fun otherConfig(): FakeOtherConfig = FakeOtherConfig()
+            @JvmStatic fun decoderConfig(): FakeDecoderConfig = FakeDecoderConfig().apply { globeIgnoreMs = 300.0f }
+        }
+    }
+
+    @Test fun globeThrottlePolicyFindsUnique500fDecoderConfigField() {
+        val target = GlobeThrottlePolicy.findLatinThrottleConfig(FakeLatinIme::class.java)
+        assertNotNull(target)
+        val (method, field) = target!!
+        assertEquals("decoderConfig", method.name)
+        assertEquals("globeIgnoreMs", field.name)
+        val cfg = method.invoke(null)!!
+        assertEquals(300.0f, field.getFloat(cfg))
+        field.setFloat(cfg, 0.0f)
+        assertEquals(0.0f, field.getFloat(cfg))
+    }
+
+    @Test fun nativeCandidateBridgeClaimStripForWordPreservesSameImeItemsAndResetsOnNewIme() {
+        val editor1 = FakeEditor()
+        val ime1 = FakeIme(editor1)
+        val ime2 = FakeIme(FakeEditor())
+        val bridge = fakeBridge()
+        val items = listOf(SuggestionItem("việt", isNextWord = false))
+
+        bridge.publishWord(ime1, items, sourceWord = "viet", connection = null, caretOffset = 4)
+        assertEquals(1, editor1.updateCalls)
+        assertEquals(1, bridge.publishedCount)
+
+        // Re-claiming for the same IME must not fire textCandidatesUpdated or drop pending items.
+        bridge.claimStripForWord(ime1)
+        assertTrue(bridge.isOwningStrip)
+        assertEquals(1, editor1.updateCalls)
+        assertEquals(1, bridge.publishedCount)
+
+        // Claiming for a different IME must reset stale items from ime1 while claiming ownership.
+        bridge.claimStripForWord(ime2)
+        assertTrue(bridge.isOwningStrip)
+        assertEquals(0, bridge.publishedCount)
     }
 }
