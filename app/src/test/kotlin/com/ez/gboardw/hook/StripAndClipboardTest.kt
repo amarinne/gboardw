@@ -430,4 +430,29 @@ class StripAndClipboardTest {
         assertTrue(stillInsideAfterNested)
         assertFalse(bridge.isInsideBridgeCall)
     }
+
+    @Test fun languageSwitcherQuickSwitchNextInvokesManagerDirectlyWithGlobeReason() {
+        val mgr = Any()
+        var calledAllowOther: Boolean? = null
+        var calledReason: Any? = null
+        val switcher = LanguageSwitcher(
+            setCurrentEntry = { _, _, _ -> },
+            switchToNextEntry = { m, allowOther, reason ->
+                assertSame(mgr, m)
+                calledAllowOther = allowOther
+                calledReason = reason
+                true
+            },
+            fetchEnabledEntries = { listOf("en", "vi") },
+            fetchManager = { mgr },
+            fetchCurrentEntry = { "vi" },
+            fetchLocale = { Locale.forLanguageTag(it as String) },
+            switchReason = "LANGUAGE_PICKER",
+            globeKeyReason = "GLOBE_KEY",
+        )
+        assertTrue(switcher.canQuickSwitchNext)
+        assertTrue(switcher.switchToNext())
+        assertEquals(false, calledAllowOther)
+        assertEquals("GLOBE_KEY", calledReason)
+    }
 }

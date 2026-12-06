@@ -32,7 +32,7 @@ import kotlin.math.abs
 internal class LanguagePopupMenu(
     private val switcherProvider: () -> LanguageSwitcher?,
     private val activeLanguageProvider: () -> String,
-    private val onSwitching: (LanguageOption) -> Unit,
+    private val onSwitching: (LanguageOption?) -> Unit,
     private val onSwitched: () -> Unit,
 ) {
     private val handler = Handler(Looper.getMainLooper())
@@ -112,6 +112,7 @@ internal class LanguagePopupMenu(
                 return false
             }
             MotionEvent.ACTION_UP -> {
+                val wasShortTap = longPressArmed
                 cancelArm()
                 if (popupActiveFromHold) {
                     popupActiveFromHold = false
@@ -126,6 +127,19 @@ internal class LanguagePopupMenu(
                     }
                     // If released without dragging off the globe key, keep popup open in tap mode.
                     return true
+                }
+                if (wasShortTap) {
+                    val switcher = switcherProvider()
+                    if (switcher != null && switcher.canQuickSwitchNext) {
+                        // Bypass Gboard's 300-500ms globe_key_ignore_time_interval throttle after typing
+                        // by invoking InputMethodEntryManager.switchToNextInputMethodEntry directly.
+                        sendSyntheticCancel(softKeyboardView)
+                        onSwitching(null)
+                        if (switcher.switchToNext()) {
+                            onSwitched()
+                            return true
+                        }
+                    }
                 }
                 return false
             }

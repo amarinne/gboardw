@@ -178,11 +178,16 @@ class EngineHook : IXposedHookLoadPackage {
         return LanguagePopupMenu(
             switcherProvider = { languageSwitcher },
             activeLanguageProvider = { lastLanguage },
-            onSwitching = {
+            onSwitching = { option ->
+                // End active VN session immediately at t=0ms so letters typed right after
+                // tapping the globe key never get mangled while Gboard finishes switching.
+                if (option == null || option.langTag != "vi") {
+                    runCatching { endSession(true) }
+                }
                 mainHandler?.post {
                     runCatching {
                         tryAttachStrip(imsRef?.get(), lastInputViewRef?.get())
-                        ensureStripBar().showLanguageLoading()
+                        ensureStripBar().showLanguageLoading(delayMs = 90L)
                     }
                 }
             },
@@ -440,6 +445,7 @@ class EngineHook : IXposedHookLoadPackage {
                         .put("host_next_word_hooked", nativeCandidates?.hostNextWordHooked ?: false)
                         .put("native_candidates_count", nativeCandidates?.publishedCount ?: 0)
                         .put("langs", languageSwitcher?.count() ?: 0)
+                        .put("quick_switch_hooked", languageSwitcher?.canQuickSwitchNext ?: false)
                         .put("strip_state", stripBar?.debugState() ?: "uninitialized").toString()
                 }
             }
