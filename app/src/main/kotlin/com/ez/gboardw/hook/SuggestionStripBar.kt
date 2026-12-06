@@ -35,6 +35,7 @@ internal class SuggestionStripBar {
     private var lastAttachReason = "unattached"
 
     private val loadingTimeoutRunnable = Runnable { clearLanguageLoading() }
+    private val loadingDelayRunnable = Runnable { showLanguageLoadingNow() }
 
     fun needsAttach(): Boolean {
         val track = loadingTrack ?: return true
@@ -89,7 +90,16 @@ internal class SuggestionStripBar {
         loadingThumb = null
     }
 
-    fun showLanguageLoading() {
+    fun showLanguageLoading(delayMs: Long = 0L) {
+        mainHandler.removeCallbacks(loadingDelayRunnable)
+        if (delayMs > 0L) {
+            mainHandler.postDelayed(loadingDelayRunnable, delayMs)
+        } else {
+            showLanguageLoadingNow()
+        }
+    }
+
+    private fun showLanguageLoadingNow() {
         val track = loadingTrack ?: return
         val thumb = loadingThumb ?: return
         val host = hostViewRef?.get() ?: return
@@ -132,6 +142,7 @@ internal class SuggestionStripBar {
     }
 
     fun clearLanguageLoading() {
+        mainHandler.removeCallbacks(loadingDelayRunnable)
         if (!loadingActive && loadingAnimator == null) return
         loadingActive = false
         mainHandler.removeCallbacks(loadingTimeoutRunnable)
