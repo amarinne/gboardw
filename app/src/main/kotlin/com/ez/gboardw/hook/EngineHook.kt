@@ -10,6 +10,7 @@ import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.SparseArray
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -20,6 +21,8 @@ import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.File
 import java.lang.ref.WeakReference
+import java.lang.reflect.Field
+import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.Locale
 import java.util.Properties
@@ -57,6 +60,8 @@ class EngineHook : IXposedHookLoadPackage {
     @Volatile private var nativePasteHooked = false
     @Volatile private var nativeCandidates: NativeCandidateBridge? = null
     @Volatile private var editorCandidatesHooked = false
+    @Volatile private var globeThrottleLatinHooked = false
+    @Volatile private var globeThrottleCjkHooked = false
     private val hookedEditorClasses = HashSet<Class<*>>()
     @Volatile private var lastHostCandidateTapMs = 0L
     private var directory: File? = null
@@ -68,11 +73,8 @@ class EngineHook : IXposedHookLoadPackage {
     @Volatile private var languageSwitcher: LanguageSwitcher? = null
     private var languagePopup: LanguagePopupMenu? = null
     private var lastCommittedWord = ""
-    @Volatile private var stripRefreshPending = false
-    private val stripRefreshRunnable = Runnable {
-        stripRefreshPending = false
-        refreshStripNow()
-    }
+    private var stripSyncGen = 0L
+    private var deferredStripRunnable: Runnable? = null
 
     override fun handleLoadPackage(p: XC_LoadPackage.LoadPackageParam) {
         if (p.packageName != TARGET || p.processName != TARGET) return
@@ -179,9 +181,7 @@ class EngineHook : IXposedHookLoadPackage {
             switcherProvider = { languageSwitcher },
             activeLanguageProvider = { lastLanguage },
             onSwitching = { option ->
-                // End active VN session immediately at t=0ms so letters typed right after
-                // tapping the globe key never get mangled while Gboard finishes switching.
-                if (option == null || option.langTag != "vi") {
+                if (option.langTag != "vi") {
                     runCatching { endSession(true) }
                 }
                 mainHandler?.post {
@@ -217,7 +217,7 @@ class EngineHook : IXposedHookLoadPackage {
             suggestionsAccepted++
             if (prev.isNotEmpty()) predictor?.recordPair(prev, item.text)
             lastCommittedWord = item.text
-            syncStripNow(triggerHostNextWord = appendSpace)
+            scheduleDeferredStripSync(triggerHostNextWord = appendSpace)
         } else {
             // Stale candidate (e.g. caret moved externally): clear strip without mutating text.
             nativeCandidates?.clear(active.ime)
@@ -225,21 +225,43 @@ class EngineHook : IXposedHookLoadPackage {
     }
 
     private fun scheduleStripRefresh() {
-        val handler = mainHandler ?: return
-        if (stripRefreshPending) return
-        stripRefreshPending = true
-        handler.post(stripRefreshRunnable)
+        scheduleDeferredStripSync(triggerHostNextWord = false)
     }
 
-    private fun syncStripNow(triggerHostNextWord: Boolean = false) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            refreshStripNow(triggerHostNextWord)
-        } else {
-            val expected = session
-            mainHandler?.post {
-                if (session === expected) refreshStripNow(triggerHostNextWord)
-            }
+    private fun cancelDeferredStripSync() {
+        stripSyncGen++
+        deferredStripRunnable?.let { mainHandler?.removeCallbacks(it) }
+        deferredStripRunnable = null
+    }
+
+    private fun onComposerStateChanged(active: ComposerSession) {
+        if (enabled && lastLanguage == "vi" && active.suggestionsAllowed &&
+            !active.isLiteralMode && !active.isMidWord && active.cursorWord().isNotEmpty()) {
+            // Lightweight (<1us) synchronous ownership claim blocks off-main Delight5 callbacks
+            // until the deferred candidate publish executes on the next Looper tick.
+            nativeCandidates?.claimStripForWord(active.ime)
         }
+        scheduleDeferredStripSync(triggerHostNextWord = false)
+    }
+
+    private fun scheduleDeferredStripSync(
+        triggerHostNextWord: Boolean = false,
+        refreshBefore: Boolean = false,
+    ) {
+        val handler = mainHandler ?: return
+        val gen = ++stripSyncGen
+        val expected = session
+        deferredStripRunnable?.let { handler.removeCallbacks(it) }
+        val task = Runnable {
+            if (gen != stripSyncGen || session !== expected) return@Runnable
+            deferredStripRunnable = null
+            if (refreshBefore && expected != null) {
+                expected.refreshBeforeFromEditor()
+            }
+            refreshStripNow(triggerHostNextWord = triggerHostNextWord)
+        }
+        deferredStripRunnable = task
+        handler.post(task)
     }
 
     private fun publishWordCandidates(active: ComposerSession, word: String) {
@@ -445,7 +467,8 @@ class EngineHook : IXposedHookLoadPackage {
                         .put("host_next_word_hooked", nativeCandidates?.hostNextWordHooked ?: false)
                         .put("native_candidates_count", nativeCandidates?.publishedCount ?: 0)
                         .put("langs", languageSwitcher?.count() ?: 0)
-                        .put("quick_switch_hooked", languageSwitcher?.canQuickSwitchNext ?: false)
+                        .put("globe_throttle_latin_hooked", globeThrottleLatinHooked)
+                        .put("globe_throttle_cjk_hooked", globeThrottleCjkHooked)
                         .put("strip_state", stripBar?.debugState() ?: "uninitialized").toString()
                 }
             }
@@ -536,27 +559,30 @@ class EngineHook : IXposedHookLoadPackage {
                             if (suggestionsAllowed) {
                                 nativeCandidates?.let { ensureEditorCandidateHooks(param.thisObject, it) }
                             }
-                            session = ComposerSession(
+                            var created: ComposerSession? = null
+                            created = ComposerSession(
                                 ime = param.thisObject,
                                 manager = requireNotNull(managerField.get(param.thisObject)),
                                 access = access,
                                 suggestionsAllowed = suggestionsAllowed,
-                                onStateChange = { syncStripNow(triggerHostNextWord = false) },
+                                onStateChange = { created?.let(::onComposerStateChanged) },
                                 onWordCommitted = { prev, word ->
                                     lastCommittedWord = word
                                     predictor?.recordPair(prev, word)
                                 },
-                                onSpaceCommitted = { syncStripNow(triggerHostNextWord = true) },
+                                onSpaceCommitted = { scheduleDeferredStripSync(triggerHostNextWord = true) },
                                 onSuggestionUndone = { prev ->
                                     lastCommittedWord = prev
                                 },
                                 onExternalContextChanged = {
+                                    cancelDeferredStripSync()
                                     lastCommittedWord = ""
                                     nativeCandidates?.clear(param.thisObject)
                                 },
                             ) { callback ->
                                 GuardedHost(AndroidEditor(param.thisObject, callback, access))
                             }
+                            session = created
                         }
                         scheduleStripRefresh()
                     }.onFailure { failSession(it) }
@@ -576,6 +602,11 @@ class EngineHook : IXposedHookLoadPackage {
                     runCatching {
                         if (current.isBackspacePress(param.args[0])) {
                             lastHostCandidateTapMs = 0L
+                            if (current.suggestionsAllowed && current.currentWord.isEmpty()) {
+                                // Pre-claim ownership before stock Backspace executes so off-main
+                                // Delight5 Backspace candidates cannot leak during the delete.
+                                nativeCandidates?.claimStripForWord(current.ime)
+                            }
                         }
                         if (current.beforeHostHandle(param.args[0])) param.result = true
                     }.onFailure { failSession(it) }
@@ -585,14 +616,7 @@ class EngineHook : IXposedHookLoadPackage {
                     if (current.ime !== param.thisObject || param.hasThrowable() || !current.suggestionsAllowed) return
                     if (runCatching { current.isBackspacePress(param.args[0]) }.getOrDefault(false) &&
                         current.currentWord.isEmpty()) {
-                        current.refreshBeforeFromEditor()
-                        val word = current.cursorWord()
-                        if (word.isNotEmpty() && !current.isLiteralMode && !current.isMidWord) {
-                            publishWordCandidates(current, word)
-                        } else if (current.previousWord().isEmpty()) {
-                            lastCommittedWord = ""
-                            nativeCandidates?.clear(current.ime)
-                        }
+                        scheduleDeferredStripSync(triggerHostNextWord = false, refreshBefore = true)
                     }
                 }
             })
@@ -614,6 +638,51 @@ class EngineHook : IXposedHookLoadPackage {
                     }.onFailure { failSession(it) }
                 }
             })
+            // Disable Gboard's 300-500ms post-typing globe-key throttle cleanly at the source
+            // without touching SoftKeyboardView touch press/release dispatch.
+            runCatching {
+                val target = GlobeThrottlePolicy.findLatinThrottleConfig(access.method("handle").declaringClass)
+                if (target != null) {
+                    val (configMethod, ignoreField) = target
+                    hooks += XposedBridge.hookMethod(configMethod, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val cfg = param.result ?: return
+                            runCatching { ignoreField.setFloat(cfg, 0.0f) }
+                        }
+                    })
+                    globeThrottleLatinHooked = true
+                }
+            }
+            runCatching {
+                val initMethod = access.optionalMethod("keyThrottlerInit")
+                val intervalMethod = access.optionalMethod("keyThrottlerInterval")
+                var cjkHooked = false
+                if (initMethod != null) {
+                    val mapField = GlobeThrottlePolicy.findKeyThrottlerSparseArray(initMethod.declaringClass)
+                    if (mapField != null) {
+                        hooks += XposedBridge.hookMethod(initMethod, object : XC_MethodHook() {
+                            override fun afterHookedMethod(param: MethodHookParam) {
+                                val holder = param.thisObject ?: return
+                                runCatching {
+                                    (mapField.get(holder) as? SparseArray<*>)?.delete(GlobeThrottlePolicy.GLOBE_KEY_CODE)
+                                }
+                            }
+                        })
+                        cjkHooked = true
+                    }
+                }
+                if (intervalMethod != null) {
+                    hooks += XposedBridge.hookMethod(intervalMethod, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            if (param.args.getOrNull(0) == GlobeThrottlePolicy.GLOBE_KEY_CODE) {
+                                param.result = 0L
+                            }
+                        }
+                    })
+                    cjkHooked = true
+                }
+                globeThrottleCjkHooked = cjkHooked
+            }
             runCatching {
                 val switcher = LanguageSwitcher.from(access)
                 if (switcher != null) {
@@ -716,6 +785,7 @@ class EngineHook : IXposedHookLoadPackage {
     }
 
     private fun endSession(finish: Boolean) {
+        cancelDeferredStripSync()
         val current = session ?: return
         session = null
         totalExecutions += current.executions
@@ -761,4 +831,43 @@ class EngineHook : IXposedHookLoadPackage {
 internal object NativeAutoPastePolicy {
     fun shouldSuppressDismiss(reasonCode: Int): Boolean =
         reasonCode == 0 || reasonCode == 1 || reasonCode == 9
+}
+
+/**
+ * Semantic reflection probes for Gboard's two globe-key (-10011) post-typing throttles:
+ * 1. LatinIme's static 0-arg Delight5 decoder-config builder (globe_key_ignore_time_interval, default 500f).
+ * 2. KeyThrottlerModule's SparseArray<Flag> map (globe_key_ignore_time_interval_for_cjk, key -10011).
+ */
+internal object GlobeThrottlePolicy {
+    const val GLOBE_KEY_CODE = -10011
+    private const val DEFAULT_GLOBE_IGNORE_MS = 500.0f
+
+    fun findLatinThrottleConfig(latinClass: Class<*>): Pair<Method, Field>? {
+        for (method in latinClass.declaredMethods) {
+            if (!Modifier.isStatic(method.modifiers) || method.parameterCount != 0) continue
+            val ret = method.returnType
+            if (ret.isPrimitive || ret == Void.TYPE || ret == String::class.java) continue
+            val defaultField = ret.declaredFields.singleOrNull {
+                Modifier.isStatic(it.modifiers) && it.type == ret
+            } ?: continue
+            defaultField.isAccessible = true
+            val defaultInstance = runCatching { defaultField.get(null) }.getOrNull() ?: continue
+            val matches = ret.declaredFields.filter { f ->
+                !Modifier.isStatic(f.modifiers) && f.type == Float::class.javaPrimitiveType && runCatching {
+                    f.isAccessible = true
+                    f.getFloat(defaultInstance) == DEFAULT_GLOBE_IGNORE_MS
+                }.getOrDefault(false)
+            }
+            if (matches.size == 1) {
+                method.isAccessible = true
+                return method to matches.single()
+            }
+        }
+        return null
+    }
+
+    fun findKeyThrottlerSparseArray(throttlerClass: Class<*>): Field? =
+        throttlerClass.declaredFields.singleOrNull {
+            !Modifier.isStatic(it.modifiers) && it.type == SparseArray::class.java
+        }?.apply { isAccessible = true }
 }

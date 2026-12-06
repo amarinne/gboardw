@@ -9,7 +9,7 @@ import org.luckypray.dexkit.DexKitCacheBridge
 import org.luckypray.dexkit.query.matchers.MethodMatcher
 
 internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.RecyclableBridge, private val loader: ClassLoader) {
-    companion object { const val REVISION = "semantic8" }
+    companion object { const val REVISION = "semantic9" }
 
     private val start = System.nanoTime()
     private var queries = 0
@@ -187,6 +187,22 @@ internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.Recyclabl
             })
             put("autoPasteExpired", expired)
             put("autoPasteDismiss", dismiss)
+        }
+        // Optional KeyThrottlerModule roles to disable the 300ms globe-key throttle at the source.
+        runCatching {
+            val dumpTag = one("keyThrottlerTag", MethodMatcher.create()
+                .usingEqStrings("KeyThrottlerModule")
+                .returnType(String::class.java).paramCount(0))
+            val throttler = dumpTag.declaringClass
+            val init = one("keyThrottlerInit", MethodMatcher.create()
+                .declaredClass(throttler).returnType(void).paramCount(0)
+                .usingNumbers(listOf(-10011, -10058)))
+            val interval = unique("keyThrottlerInterval", throttler.declaredMethods.filter {
+                !Modifier.isStatic(it.modifiers) && it.returnType == Long::class.javaPrimitiveType &&
+                    it.parameterCount == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType
+            })
+            put("keyThrottlerInit", init)
+            put("keyThrottlerInterval", interval)
         }
         return symbols.toMap()
     }

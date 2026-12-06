@@ -20,13 +20,11 @@ internal data class LanguageOption(
  */
 internal class LanguageSwitcher internal constructor(
     private val setCurrentEntry: (Any, Any, Any) -> Unit,
-    private val switchToNextEntry: ((Any, Boolean, Any) -> Boolean)? = null,
     private val fetchEnabledEntries: () -> List<*>?,
     private val fetchManager: () -> Any?,
     private val fetchCurrentEntry: (Any) -> Any?,
     private val fetchLocale: (Any) -> Locale,
     private val switchReason: Any,
-    private val globeKeyReason: Any = switchReason,
 ) {
     private data class CachedEntry(
         val entry: Any,
@@ -71,14 +69,6 @@ internal class LanguageSwitcher internal constructor(
                 isActive = active,
             )
         }
-    }
-
-    val canQuickSwitchNext: Boolean get() = switchToNextEntry != null
-
-    fun switchToNext(): Boolean {
-        val fn = switchToNextEntry ?: return false
-        val manager = fetchManager() ?: return false
-        return runCatching { fn(manager, false, globeKeyReason) }.getOrDefault(false)
     }
 
     fun switchTo(entry: Any): Boolean {
@@ -144,30 +134,18 @@ internal class LanguageSwitcher internal constructor(
                 val localeMethod: Method = entryType.declaredMethods.single {
                     !Modifier.isStatic(it.modifiers) && it.parameterCount == 0 && it.returnType == Locale::class.java
                 }.apply { isAccessible = true }
-                val switchNext = managerClass.declaredMethods.singleOrNull {
-                    !Modifier.isStatic(it.modifiers) &&
-                        it.returnType == Boolean::class.javaPrimitiveType &&
-                        it.parameterCount == 2 &&
-                        it.parameterTypes[0] == Boolean::class.javaPrimitiveType &&
-                        it.parameterTypes[1] == reasonType
-                }?.apply { isAccessible = true }
                 val constants = reasonType.enumConstants ?: return null
                 val reason = constants.firstOrNull { (it as Enum<*>).name == "LANGUAGE_PICKER" }
                     ?: constants.firstOrNull { (it as Enum<*>).name == "GLOBE_KEY" }
                     ?: constants.firstOrNull()
                     ?: return null
-                val globeReason = constants.firstOrNull { (it as Enum<*>).name == "GLOBE_KEY" } ?: reason
                 LanguageSwitcher(
                     setCurrentEntry = { mgr, entry, r -> setCurrent.invoke(mgr, entry, r) },
-                    switchToNextEntry = switchNext?.let { m ->
-                        { mgr, allowOtherImes, r -> m.invoke(mgr, allowOtherImes, r) == true }
-                    },
                     fetchEnabledEntries = { enabledEntries.invoke(null) as? List<*> },
                     fetchManager = { singleton.get(null) },
                     fetchCurrentEntry = { mgr -> current.get(mgr) },
                     fetchLocale = { entry -> (localeMethod.invoke(entry) as? Locale) ?: Locale.ROOT },
                     switchReason = reason,
-                    globeKeyReason = globeReason,
                 ).apply { warmCache() }
             }.getOrNull()
         }
