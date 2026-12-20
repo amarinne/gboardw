@@ -9,7 +9,7 @@ import org.luckypray.dexkit.DexKitCacheBridge
 import org.luckypray.dexkit.query.matchers.MethodMatcher
 
 internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.RecyclableBridge, private val loader: ClassLoader) {
-    companion object { const val REVISION = "semantic9" }
+    companion object { const val REVISION = "semantic13" }
 
     private val start = System.nanoTime()
     private var queries = 0
@@ -203,6 +203,69 @@ internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.Recyclabl
             })
             put("keyThrottlerInit", init)
             put("keyThrottlerInterval", interval)
+        }
+        // Optional persistent clipboard history roles (disable 1-hour expiry and 5-item cap).
+        runCatching {
+            val timeLimit = one("clipboardTimeLimit", MethodMatcher.create()
+                .usingEqStrings("Failed to parse retention hours")
+                .returnType(Long::class.javaPrimitiveType!!).paramCount(1))
+            put("clipboardTimeLimit", timeLimit)
+        }
+        runCatching {
+            val adapterAnchor = one("clipboardAdapterAnchor", MethodMatcher.create()
+                .usingEqStrings(
+                    "com/google/android/apps/inputmethod/libs/clipboard/ClipboardAdapter",
+                    "Incompatible type for view holder.",
+                ))
+            val adapterTrim = one("clipboardAdapterTrim", MethodMatcher.create()
+                .declaredClass(adapterAnchor.declaringClass)
+                .returnType(void).paramCount(0)
+                .usingNumbers(listOf(100, 5)))
+            put("clipboardAdapterTrim", adapterTrim)
+        }
+        // Optional language-switch accelerator roles (all gracefully skipped if host layout changes).
+        runCatching {
+            val subtypeSwitch = one("subtypeSwitch", MethodMatcher.create()
+                .usingEqStrings("IMS.switchInputMethod() failed!")
+                .returnType(void).paramCount(3))
+            put("subtypeSwitch", subtypeSwitch)
+        }
+        runCatching {
+            val viewMgrTag = one("softKeyboardViewTag", MethodMatcher.create()
+                .usingEqStrings("SoftKeyboardViewManager")
+                .returnType(String::class.java).paramCount(0))
+            val viewMgrClear = unique("softKeyboardViewClear", viewMgrTag.declaringClass.declaredMethods.filter {
+                !Modifier.isStatic(it.modifiers) && it.returnType == void &&
+                    it.parameterCount == 1 && it.parameterTypes[0] == bool
+            })
+            put("softKeyboardViewClear", viewMgrClear)
+        }
+        runCatching {
+            val resetDecoder = one("delightResetDecoder", MethodMatcher.create()
+                .usingEqStrings("resetDecoder() : Locale = %s")
+                .returnType(bool).paramCount(2))
+            if (List::class.java.isAssignableFrom(resetDecoder.parameterTypes[0])) {
+                put("delightResetDecoder", resetDecoder)
+            }
+        }
+        runCatching {
+            val spacebarHelper = one("spacebarDecorator", MethodMatcher.create()
+                .usingEqStrings("Wrong length of localized_customized_locale_names!"))
+            val decClass = spacebarHelper.declaringClass
+            val softKeyViewClass = Class.forName(
+                "com.google.android.libraries.inputmethod.widgets.SoftKeyView", false, loader,
+            )
+            val setLabel = unique("softKeySetLabel", softKeyViewClass.declaredMethods.filter {
+                !Modifier.isStatic(it.modifiers) && it.returnType == void &&
+                    it.parameterCount == 2 &&
+                    it.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                    it.parameterTypes[1] == CharSequence::class.java
+            })
+            val update = unique("spacebarUpdate", decClass.declaredMethods.filter {
+                !Modifier.isStatic(it.modifiers) && it.returnType == void && it.parameterCount == 0 &&
+                    calls(it, setLabel)
+            })
+            put("spacebarUpdate", update)
         }
         return symbols.toMap()
     }

@@ -25,6 +25,7 @@ internal class SuggestionStripBar {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var hostViewRef: WeakReference<FrameLayout>? = null
     private var headerHolderRef: WeakReference<ViewGroup>? = null
+    private var candidateHolderRef: WeakReference<ViewGroup>? = null
     private var loadingTrack: FrameLayout? = null
     private var loadingThumb: View? = null
     private var loadingAnimator: ObjectAnimator? = null
@@ -86,8 +87,35 @@ internal class SuggestionStripBar {
         (track?.parent as? ViewGroup)?.removeView(track)
         hostViewRef = null
         headerHolderRef = null
+        candidateHolderRef = null
         loadingTrack = null
         loadingThumb = null
+    }
+
+    /**
+     * Returns the visible candidate slot count of Gboard's LatinFixedCountCandidatesHolderView
+     * (typically 3 on phones, 5 on unfolded foldables/tablets), defaulting to 3 when unattached.
+     */
+    fun candidateSlotCount(): Int {
+        val cached = candidateHolderRef?.get()
+        if (cached != null && cached.isAttachedToWindow && cached.childCount >= 2) {
+            return cached.childCount.coerceIn(2, 9)
+        }
+        val header = headerHolderRef?.get() ?: return 3
+        val found = findCandidateHolder(header) ?: return 3
+        candidateHolderRef = WeakReference(found)
+        return found.childCount.coerceIn(2, 9)
+    }
+
+    private fun findCandidateHolder(node: View): ViewGroup? {
+        if (node is ViewGroup) {
+            if (node.javaClass.simpleName == "LatinFixedCountCandidatesHolderView") return node
+            for (i in 0 until node.childCount) {
+                val found = findCandidateHolder(node.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
     }
 
     fun showLanguageLoading(delayMs: Long = 0L) {

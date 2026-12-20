@@ -25,6 +25,7 @@ internal class LanguageSwitcher internal constructor(
     private val fetchCurrentEntry: (Any) -> Any?,
     private val fetchLocale: (Any) -> Locale,
     private val switchReason: Any,
+    val switchToNextMethod: Method? = null,
 ) {
     private data class CachedEntry(
         val entry: Any,
@@ -45,18 +46,30 @@ internal class LanguageSwitcher internal constructor(
 
     fun count(): Int = ensureCache().size
 
-    fun listOptions(fallbackActiveLang: String = ""): List<LanguageOption> {
+    fun localeOf(entry: Any): Locale? =
+        runCatching { fetchLocale(entry) }.getOrNull()
+
+    fun currentLocale(): Locale? {
+        val manager = fetchManager() ?: return null
+        val current = runCatching { fetchCurrentEntry(manager) }.getOrNull() ?: return null
+        return runCatching { fetchLocale(current) }.getOrNull()
+    }
+
+    fun listOptions(fallbackActiveLang: String = "", activeLangOverride: String? = null): List<LanguageOption> {
         val base = ensureCache()
         if (base.isEmpty()) return emptyList()
+        val override = activeLangOverride?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
         val manager = fetchManager()
-        val current = if (manager != null) runCatching { fetchCurrentEntry(manager) }.getOrNull() else null
+        val current = if (override == null && manager != null) {
+            runCatching { fetchCurrentEntry(manager) }.getOrNull()
+        } else null
         var matchedDirect = false
         if (current != null) {
             matchedDirect = base.any { it.entry == current }
         }
-        val fallback = fallbackActiveLang.lowercase(Locale.ROOT)
+        val fallback = override ?: fallbackActiveLang.lowercase(Locale.ROOT)
         return base.map { item ->
-            val active = if (matchedDirect) {
+            val active = if (override == null && matchedDirect) {
                 item.entry == current
             } else {
                 fallback.isNotEmpty() && item.langTag == fallback
@@ -134,6 +147,13 @@ internal class LanguageSwitcher internal constructor(
                 val localeMethod: Method = entryType.declaredMethods.single {
                     !Modifier.isStatic(it.modifiers) && it.parameterCount == 0 && it.returnType == Locale::class.java
                 }.apply { isAccessible = true }
+                val switchNext = managerClass.declaredMethods.singleOrNull {
+                    !Modifier.isStatic(it.modifiers) &&
+                        it.returnType == Boolean::class.javaPrimitiveType &&
+                        it.parameterCount == 2 &&
+                        it.parameterTypes[0] == Boolean::class.javaPrimitiveType &&
+                        it.parameterTypes[1] == reasonType
+                }?.apply { isAccessible = true }
                 val constants = reasonType.enumConstants ?: return null
                 val reason = constants.firstOrNull { (it as Enum<*>).name == "LANGUAGE_PICKER" }
                     ?: constants.firstOrNull { (it as Enum<*>).name == "GLOBE_KEY" }
@@ -146,6 +166,7 @@ internal class LanguageSwitcher internal constructor(
                     fetchCurrentEntry = { mgr -> current.get(mgr) },
                     fetchLocale = { entry -> (localeMethod.invoke(entry) as? Locale) ?: Locale.ROOT },
                     switchReason = reason,
+                    switchToNextMethod = switchNext,
                 ).apply { warmCache() }
             }.getOrNull()
         }

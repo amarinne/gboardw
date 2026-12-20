@@ -169,12 +169,228 @@ class StripAndClipboardTest {
         assertEquals("viế", ComposerSession.extractCursorWord(host.lastBefore()))
     }
 
-    @Test fun nativeAutoPasteDismissPolicyPreservesChipOnPasteAndTimeout() {
-        assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(0))  // text paste click
-        assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(1))  // image paste click
-        assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(9))  // 2-minute timeout
-        assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(7)) // matched/removed
-        assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(10)) // clipboard item deleted/replaced
+    @Test fun nativeAutoPastePolicyMatchesCoexistPriorityAndDismissRules() {
+        // Paste clicks (0, 1, 11) and explicit delete/clear (10) dismiss the chip.
+        assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(0))
+        assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(1))
+        assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(11))
+        assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(10))
+        // Spurious text-match auto-dismiss (7) and 2-minute timeout (9) are suppressed.
+        assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(7))
+        assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(9))
+
+        // PREEMPTIVE_WITH_SUPPRESSION is demoted to PREEMPTIVE so auto-suggestions stay visible
+        // while idle empty fields still show Gboard's native paste chip.
+        assertTrue(NativeAutoPastePolicy.shouldDemoteToCoexist("PREEMPTIVE_WITH_SUPPRESSION"))
+        assertFalse(NativeAutoPastePolicy.shouldDemoteToCoexist("PREEMPTIVE"))
+        assertFalse(NativeAutoPastePolicy.shouldDemoteToCoexist("DEFAULT"))
+        assertFalse(NativeAutoPastePolicy.shouldDemoteToCoexist(null))
+    }
+
+    @Test fun autoPasteStripLabelFormattingCoversShortLongMultilineSensitiveAndImage() {
+        val icon = AutoPasteController.CLIP_ICON
+        assertEquals("$icon hello", AutoPasteController.formatStripLabel("hello", "", sensitive = false))
+        assertEquals("$icon 0912345678", AutoPasteController.formatStripLabel("0912345678", "", sensitive = false))
+        assertEquals("$icon Xin chào thế giới", AutoPasteController.formatStripLabel("  Xin\n\tchào   thế giới  ", "", sensitive = false))
+        assertEquals(
+            "$icon 123456789012345678901234",
+            AutoPasteController.formatStripLabel("123456789012345678901234567890", "", sensitive = false),
+        )
+        assertEquals("$icon •••••", AutoPasteController.formatStripLabel("secret123", "", sensitive = true))
+        assertEquals("$icon Image", AutoPasteController.formatStripLabel("   ", "content://media/shot.png", sensitive = false))
+        assertNull(AutoPasteController.formatStripLabel("   ", "", sensitive = false))
+        assertTrue(AutoPasteController.isMaskedText("•••••"))
+        assertFalse(AutoPasteController.isMaskedText("hello"))
+    }
+
+    @Suppress("unused")
+    private enum class FakePriority { DEFAULT, PREEMPTIVE, PREEMPTIVE_WITH_SUPPRESSION }
+
+    @Suppress("unused")
+    private enum class FakeProactiveCategory { UNKNOWN, CLIPBOARD }
+
+    @Suppress("unused")
+    private class FakeProactiveSuggestions(
+        @JvmField val category: FakeProactiveCategory = FakeProactiveCategory.CLIPBOARD,
+        @JvmField val views: List<Any> = listOf("chip"),
+    )
+
+    @Suppress("unused")
+    private class FakeAutoPasteHelper {
+        @JvmField var priority: FakePriority? = FakePriority.PREEMPTIVE
+        @JvmField var clips: List<FakeClipItem>? = listOf(FakeClipItem(FakeClipContent("Xin chào thế giới", "", 0, 0, "", 0)))
+        @JvmField var suggestions: FakeProactiveSuggestions? = FakeProactiveSuggestions()
+        @JvmField val chipViews: MutableMap<Any, Any> = HashMap()
+        @JvmField val plainTextViews: MutableSet<Any> = HashSet()
+        var dismissedCode: Int? = null
+
+        private fun showWithPriority(p: FakePriority, suppressFloating: Boolean) {
+            priority = p
+        }
+
+        private fun dismiss(code: Int) {
+            dismissedCode = code
+            clips = null
+            suggestions = null
+        }
+    }
+
+    @Test fun autoPasteControllerExtractsActiveClipMetadataAndHandlesSensitiveAndImage() {
+        val dismissMethod = FakeAutoPasteHelper::class.java.getDeclaredMethod("dismiss", Int::class.javaPrimitiveType)
+        val controller = AutoPasteController.from(FakeAutoPasteHelper::class.java, dismissMethod)
+        assertNotNull(controller)
+        assertEquals(FakePriority.PREEMPTIVE, controller!!.preemptive)
+
+        val helper = FakeAutoPasteHelper()
+        controller.trackHelper(helper)
+        assertTrue(controller.hasActiveClip())
+
+        val textClip = controller.activeClipInfo()
+        assertNotNull(textClip)
+        assertEquals("Xin chào thế giới", textClip!!.fullText)
+        assertFalse(textClip.sensitive)
+        assertEquals("${AutoPasteController.CLIP_ICON} Xin chào thế giới", textClip.chipLabel)
+
+        // Sensitive clip (itemType bit 4) masks preview.
+        helper.clips = listOf(FakeClipItem(FakeClipContent("top-secret", "", 4, 0, "", 0)))
+        val secretClip = controller.activeClipInfo()
+        assertNotNull(secretClip)
+        assertTrue(secretClip!!.sensitive)
+        assertEquals("${AutoPasteController.CLIP_ICON} •••••", secretClip.chipLabel)
+
+        // Image clip with empty text and non-empty URI shows Image label.
+        helper.clips = listOf(FakeClipItem(FakeClipContent("", "", 2, 0, "content://media/1", 0)))
+        val imageClip = controller.activeClipInfo()
+        assertNotNull(imageClip)
+        assertEquals("${AutoPasteController.CLIP_ICON} Image", imageClip!!.chipLabel)
+
+        // Once clip is dismissed/cleared, activeClipInfo becomes null.
+        helper.clips = null
+        assertFalse(controller.hasActiveClip())
+        assertNull(controller.activeClipInfo())
+    }
+
+    @Test fun clipboardHistoryPolicyKeepsBeyondFiveItemsDeduplicatesAndPreservesSections() {
+        assertTrue(ClipboardHistoryPolicy.RETENTION_MS >= 10L * 365 * 24 * 60 * 60 * 1000L)
+
+        // 12 unpinned items including duplicates: keeps 10 unique newest-first (well past Gboard's 5-item cap).
+        val unpinned = listOf("a", "b", "a", "c", "d", "e", "f", "g", "b", "h", "i", "j")
+        val pinned = listOf("pin1", "pin2")
+        val other = listOf("shot1")
+
+        val withHeaders = ClipboardHistoryPolicy.mergeAndDeduplicate(
+            unpinned = unpinned,
+            pinned = pinned,
+            other = other,
+            includeHeaders = true,
+            headerRecent = "<RECENT>",
+            headerPinned = "<PINNED>",
+            headerOther = "<OTHER>",
+            dedupKey = { it },
+        )
+        assertEquals(
+            listOf("<RECENT>", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "<PINNED>", "pin1", "pin2", "<OTHER>", "shot1"),
+            withHeaders,
+        )
+
+        val capped = ClipboardHistoryPolicy.mergeAndDeduplicate(
+            unpinned = (1..70).map { "item-$it" },
+            pinned = listOf("pin1"),
+            other = emptyList(),
+            includeHeaders = false,
+            headerRecent = "<RECENT>",
+            headerPinned = "<PINNED>",
+            headerOther = "<OTHER>",
+            dedupKey = { it },
+        )
+        assertEquals(ClipboardHistoryPolicy.MAX_UNPINNED_ITEMS + 1, capped.size)
+        assertEquals("item-1", capped.first())
+        assertEquals("pin1", capped.last())
+    }
+
+    @Suppress("unused")
+    private class FakeImmutableList<T>(private val backing: List<T>) : AbstractList<T>() {
+        override val size: Int get() = backing.size
+        override fun get(index: Int): T = backing[index]
+        companion object {
+            @JvmStatic fun <T> copyOf(c: Collection<T>): FakeImmutableList<T> = FakeImmutableList(ArrayList(c))
+        }
+    }
+
+    @Suppress("unused")
+    private class FakeClipContent(
+        @JvmField val text: String,
+        @JvmField val htmlText: String,
+        @JvmField val itemType: Int,
+        @JvmField val entityType: Int,
+        @JvmField val uri: String,
+        @JvmField val viewType: Int,
+    ) {
+        override fun toString(): String =
+            "frb[text=$text, htmlText=$htmlText, itemType=$itemType, entityType=$entityType, uri=$uri, viewType=$viewType]"
+    }
+
+    @Suppress("unused")
+    private class FakeClipItem(@JvmField val content: FakeClipContent) {
+        override fun toString(): String = "ClipItem{ clipItemContent = $content }"
+        companion object {
+            @JvmField val RECENT = FakeClipItem(FakeClipContent("", "", 0, 0, "", 1))
+            @JvmField val PINNED = FakeClipItem(FakeClipContent("", "", 0, 0, "", 2))
+            @JvmField val OTHER = FakeClipItem(FakeClipContent("", "", 0, 0, "", 3))
+        }
+    }
+
+    @Suppress("unused")
+    private class FakeClipboardUtils {
+        companion object {
+            var unpinnedRows: List<FakeClipItem> = emptyList()
+            var pinnedRows: List<FakeClipItem> = emptyList()
+            var otherRows: List<FakeClipItem> = emptyList()
+
+            @JvmStatic fun toValues(item: FakeClipItem): android.content.ContentValues? = null
+            @JvmStatic fun loadItems(ctx: android.content.Context, headers: Boolean): FakeImmutableList<FakeClipItem> =
+                FakeImmutableList.copyOf(emptyList())
+            @JvmStatic fun queryItems(
+                ctx: android.content.Context?,
+                selection: String,
+                args: Array<String>?,
+                orderBy: String,
+            ): FakeImmutableList<FakeClipItem> = when {
+                selection.contains("(item_type & 1) != 0") -> FakeImmutableList.copyOf(pinnedRows)
+                selection.contains("(item_type & 2) != 0") -> FakeImmutableList.copyOf(otherRows)
+                else -> FakeImmutableList.copyOf(unpinnedRows)
+            }
+        }
+    }
+
+    @Test fun clipboardHistoryBridgeDiscoversHeadersDeduplicatesAndReturnsMoreThanFiveItems() {
+        val bridge = ClipboardHistoryBridge.from(FakeClipboardUtils::class.java)
+        assertNotNull(bridge)
+        val item1 = FakeClipItem(FakeClipContent("one", "", 0, 0, "", 0))
+        val item2 = FakeClipItem(FakeClipContent("two", "", 0, 0, "", 0))
+        val dup1 = FakeClipItem(FakeClipContent("one", "", 0, 0, "", 0))
+        val item3 = FakeClipItem(FakeClipContent("three", "", 0, 0, "", 0))
+        val item4 = FakeClipItem(FakeClipContent("four", "", 0, 0, "", 0))
+        val item5 = FakeClipItem(FakeClipContent("five", "", 0, 0, "", 0))
+        val item6 = FakeClipItem(FakeClipContent("six", "", 0, 0, "", 0))
+        val item7 = FakeClipItem(FakeClipContent("seven", "", 0, 0, "", 0))
+        val pin1 = FakeClipItem(FakeClipContent("pinned", "", 1, 0, "", 0))
+        FakeClipboardUtils.unpinnedRows = listOf(item1, item2, dup1, item3, item4, item5, item6, item7)
+        FakeClipboardUtils.pinnedRows = listOf(pin1)
+        FakeClipboardUtils.otherRows = emptyList()
+
+        val result = bridge!!.loadPersistentHistory(null, includeHeaders = true) as? List<*>
+        assertNotNull(result)
+        assertEquals(
+            listOf(
+                FakeClipItem.RECENT,
+                item1, item2, item3, item4, item5, item6, item7,
+                FakeClipItem.PINNED,
+                pin1,
+                FakeClipItem.OTHER,
+            ),
+            result,
+        )
     }
 
     @Test fun languageSwitcherCachesEntriesAndRefreshesOnlyOnAddOrRemove() {
@@ -335,10 +551,45 @@ class StripAndClipboardTest {
     }
 
     @Suppress("unused")
-    private class FakeCandidate(val text: CharSequence) {
+    private enum class FakeCandidateType { RECOMMENDATION, PREDICTION }
+
+    @Suppress("unused")
+    private class FakeCandidate(b: Builder) {
+        @JvmField val text: CharSequence? = b.text
+        @JvmField val contentDescription: String? = b.contentDescription
+        @JvmField val type: FakeCandidateType = b.type
+        @JvmField val rank: Int = b.rank
+        @JvmField val position: Int = b.position
+        @JvmField val data: Any? = b.data
+        @JvmField val uiData: Any? = b.uiData
+        @JvmField val renderStyle: Int = b.renderStyle
+
+        override fun toString(): String {
+            val styleName = when (renderStyle) {
+                1 -> "DEFAULT"
+                9 -> "CHIP"
+                10 -> "ICON_HOLDER"
+                else -> "OTHER"
+            }
+            return "Candidate : text = '$text' : rank = $rank : position = $position : autoCorrection = false : type = $type : renderStyle = $styleName : contentDescription = $contentDescription : revertAutoCorrection = false"
+        }
+
         class Builder {
-            @JvmField var text: CharSequence = ""
-            fun build(): FakeCandidate = FakeCandidate(text)
+            @JvmField var text: CharSequence? = null
+            @JvmField var contentDescription: String? = null
+            @JvmField var type: FakeCandidateType = FakeCandidateType.RECOMMENDATION
+            @JvmField var rank: Int = 0
+            @JvmField var position: Int = 0
+            @JvmField var data: Any? = null
+            @JvmField var uiData: Any? = null
+            @JvmField var renderStyle: Int = 1
+
+            fun build(): FakeCandidate {
+                if (renderStyle == 10 && uiData !is Int) {
+                    throw IllegalStateException("Image model $uiData is not supported")
+                }
+                return FakeCandidate(this)
+            }
         }
     }
 
@@ -347,14 +598,17 @@ class StripAndClipboardTest {
         var throwOnUpdate = false
         var updateCalls = 0
         var appendCalls = 0
+        var lastAppended: List<FakeCandidate> = emptyList()
         var onUpdateHook: (() -> Unit)? = null
         fun textCandidatesUpdated(hasCandidates: Boolean) {
             updateCalls++
             onUpdateHook?.invoke()
             if (throwOnUpdate) throw IllegalStateException("simulated host failure")
         }
+        @Suppress("UNCHECKED_CAST")
         fun appendTextCandidates(list: List<*>, highlighted: FakeCandidate?, hasMore: Boolean) {
             appendCalls++
+            lastAppended = list.filterIsInstance<FakeCandidate>()
         }
     }
 
@@ -374,7 +628,9 @@ class StripAndClipboardTest {
         val sel = FakeIme::class.java.getDeclaredMethod("selectCandidate", FakeCandidate::class.java, Boolean::class.javaPrimitiveType)
         val bCtor = FakeCandidate.Builder::class.java.getDeclaredConstructor()
         val bBuild = FakeCandidate.Builder::class.java.getDeclaredMethod("build")
-        val textField = FakeCandidate.Builder::class.java.getDeclaredField("text")
+        val probe = NativeCandidateBridge.probeBuilderFields(
+            FakeCandidate::class.java, FakeCandidate.Builder::class.java, bCtor, bBuild
+        )!!
         return NativeCandidateBridge(
             editorField = editorField,
             textCandidatesUpdated = updated,
@@ -386,13 +642,102 @@ class StripAndClipboardTest {
             asyncFetchSuggestionsMethod = null,
             builderCtor = bCtor,
             builderBuild = bBuild,
-            textField = textField,
-            rankField = null,
-            positionField = null,
-            typeField = null,
-            recommendationType = null,
-            predictionType = null,
+            textField = probe.textField,
+            rankField = probe.rankField,
+            positionField = probe.positionField,
+            typeField = probe.typeField,
+            recommendationType = probe.recommendationType,
+            predictionType = probe.predictionType,
+            renderStyleField = probe.renderStyleField,
+            uiDataField = probe.uiDataField,
+            contentDescField = probe.contentDescField,
+            candidatePositionField = probe.candidatePositionField,
+            candidateRankField = probe.candidateRankField,
         )
+    }
+
+    @Test fun nativeCandidateBridgeProbesChipStyleAndInjectsPasteOptionIntoSuggestionStrip() {
+        val bridge = fakeBridge()
+        assertTrue(bridge.pasteChipStyleHooked)
+
+        val clip = ActiveClipInfo(
+            fullText = "hello clipboard",
+            uri = "",
+            sensitive = false,
+            chipLabel = "${AutoPasteController.CLIP_ICON} hello cl…",
+            contentDesc = "Paste hello cl…",
+        )
+
+        fun cand(text: String, pos: Int, rank: Int = pos): FakeCandidate =
+            FakeCandidate.Builder().apply {
+                this.text = text
+                this.position = pos
+                this.rank = rank
+            }.build()
+
+        // 1 suggestion on 3-slot strip -> appends paste chip at position 1 without dropping suggestion.
+        val one = bridge.injectPasteCandidate(listOf(cand("chào", 0)), null, clip, visibleSlots = 3)!!
+        assertEquals(2, one.size)
+        val onePaste = one[1] as FakeCandidate
+        assertEquals(clip.chipLabel, onePaste.text)
+        assertEquals(clip.chipLabel, onePaste.uiData)
+        assertEquals(NativeCandidateBridge.RENDER_STYLE_CHIP, onePaste.renderStyle)
+        assertEquals(1, onePaste.position)
+        assertEquals(clip, bridge.lookupPasteSelection(onePaste))
+        assertNull(bridge.lookupPasteSelection(one[0]))
+
+        // 2 suggestions on 3-slot strip -> appends paste chip at position 2 keeping both suggestions.
+        val two = bridge.injectPasteCandidate(listOf(cand("chào", 0), cand("cảm", 1)), null, clip, visibleSlots = 3)!!
+        assertEquals(3, two.size)
+        assertEquals("chào", (two[0] as FakeCandidate).text)
+        assertEquals("cảm", (two[1] as FakeCandidate).text)
+        assertEquals(2, (two[2] as FakeCandidate).position)
+        assertEquals(clip, bridge.lookupPasteSelection(two[2]))
+
+        // 3 suggestions with center highlighted -> replaces rightmost position 2, keeping highlighted center.
+        val c0 = cand("chào", 0)
+        val c1 = cand("cảm", 1)
+        val c2 = cand("lỗi", 2)
+        val three = bridge.injectPasteCandidate(listOf(c0, c1, c2), highlighted = c1, clip = clip, visibleSlots = 3)!!
+        assertEquals(3, three.size)
+        assertSame(c0, three[0])
+        assertSame(c1, three[1])
+        val threePaste = three[2] as FakeCandidate
+        assertEquals(2, threePaste.position)
+        assertEquals(NativeCandidateBridge.RENDER_STYLE_CHIP, threePaste.renderStyle)
+        assertEquals(clip, bridge.lookupPasteSelection(threePaste))
+
+        // 5 suggestions on 3-slot phone -> replaces visible rightmost slot (pos 2), NOT invisible pos 4.
+        val five = (0..4).map { cand("w$it", it) }
+        val fiveOn3 = bridge.injectPasteCandidate(five, highlighted = five[1], clip = clip, visibleSlots = 3)!!
+        assertSame(five[0], fiveOn3[0])
+        assertSame(five[1], fiveOn3[1])
+        assertEquals(clip, bridge.lookupPasteSelection(fiveOn3[2]))
+        assertSame(five[3], fiveOn3[3])
+        assertSame(five[4], fiveOn3[4])
+
+        // 5 suggestions on 5-slot unfolded screen -> replaces rightmost slot (pos 4).
+        val fiveOn5 = bridge.injectPasteCandidate(five, highlighted = five[2], clip = clip, visibleSlots = 5)!!
+        assertSame(five[0], fiveOn5[0])
+        assertSame(five[1], fiveOn5[1])
+        assertSame(five[2], fiveOn5[2])
+        assertSame(five[3], fiveOn5[3])
+        assertEquals(clip, bridge.lookupPasteSelection(fiveOn5[4]))
+
+        // Overflow batch (minPos > 0) is left untouched (returns null).
+        assertNull(bridge.injectPasteCandidate(listOf(cand("x", 3), cand("y", 4)), null, clip, visibleSlots = 3))
+
+        // Vietnamese mid-word handleRequestCandidates keeps top suggestions + rightmost paste chip.
+        val editor = FakeEditor()
+        val ime = FakeIme(editor)
+        val viItems = listOf("việt", "viết", "viện", "viên").map { SuggestionItem(it, isNextWord = false) }
+        bridge.publishWord(ime, viItems, sourceWord = "viet", activeClipLabel = clip.chipLabel)
+        assertTrue(bridge.handleRequestCandidates(ime, maxCount = 6, activeClip = clip, visibleSlots = 3))
+        assertEquals(listOf("việt", "viết", clip.chipLabel), editor.lastAppended.map { it.text })
+        assertEquals(NativeCandidateBridge.RENDER_STYLE_CHIP, editor.lastAppended[2].renderStyle)
+        assertEquals(clip.chipLabel, editor.lastAppended[2].uiData)
+        assertEquals(clip, bridge.lookupPasteSelection(editor.lastAppended[2]))
+        assertEquals("việt", bridge.lookupSelection(editor.lastAppended[0])?.item?.text)
     }
 
     @Test fun failedPublishReleasesOwnershipAndAllowsRetryAndBridgeDepthIsThreadLocal() {

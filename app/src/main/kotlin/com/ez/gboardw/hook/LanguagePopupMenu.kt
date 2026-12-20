@@ -34,6 +34,7 @@ internal class LanguagePopupMenu(
     private val activeLanguageProvider: () -> String,
     private val onSwitching: (LanguageOption) -> Unit,
     private val onSwitched: () -> Unit,
+    private val onSelectOption: ((LanguageOption, List<LanguageOption>) -> Boolean)? = null,
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private var globeIdsResolved = false
@@ -173,7 +174,8 @@ internal class LanguagePopupMenu(
 
     private fun openPopup(hostView: View, globeView: View) {
         val switcher = switcherProvider() ?: return
-        val options = switcher.listOptions(activeLanguageProvider())
+        val activeLang = activeLanguageProvider()
+        val options = switcher.listOptions(fallbackActiveLang = activeLang, activeLangOverride = activeLang)
         if (options.size < 2) return
         val ctx = hostView.context
         if (hostView.windowToken == null) return
@@ -346,6 +348,13 @@ internal class LanguagePopupMenu(
 
     private fun performSwitch(option: LanguageOption) {
         val switcher = switcherProvider() ?: return
+        val activeLang = activeLanguageProvider()
+        val options = currentOptions.ifEmpty {
+            switcher.listOptions(fallbackActiveLang = activeLang, activeLangOverride = activeLang)
+        }
+        if (onSelectOption?.invoke(option, options) == true) {
+            return
+        }
         if (!option.isActive) {
             onSwitching(option)
         }

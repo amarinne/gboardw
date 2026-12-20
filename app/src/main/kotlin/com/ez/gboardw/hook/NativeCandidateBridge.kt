@@ -9,11 +9,12 @@ import java.util.IdentityHashMap
 /**
  * Bridges Vietnamese mid-word suggestions directly into Gboard's own native candidate strip
  * (IImeDelegate.textCandidatesUpdated + appendTextCandidates + LatinIme.requestCandidates /
- * selectTextCandidate) and hands post-Space next-word prediction back to Gboard's Delight5
- * engine (LatinIme.resetInputContext + asyncFetchSuggestions).
+ * selectTextCandidate), hands post-Space next-word prediction back to Gboard's Delight5
+ * engine (LatinIme.resetInputContext + asyncFetchSuggestions), and injects an extra native
+ * clipboard easy-paste pill (renderStyle = CHIP) into any active suggestion strip.
  *
  * All host handles are discovered via reflection off HostProfile's existing editor & LatinIme
- * handles (zero new DexKit queries, preserving the warm semantic8 cache).
+ * handles (zero new DexKit queries).
  */
 internal class NativeCandidateBridge internal constructor(
     private val editorField: Field,
@@ -32,6 +33,11 @@ internal class NativeCandidateBridge internal constructor(
     private val typeField: Field?,
     private val recommendationType: Any?,
     private val predictionType: Any?,
+    private val renderStyleField: Field? = null,
+    private val uiDataField: Field? = null,
+    private val contentDescField: Field? = null,
+    private val candidatePositionField: Field? = null,
+    private val candidateRankField: Field? = null,
 ) {
     internal data class BoundCandidate(
         val item: SuggestionItem,
@@ -46,7 +52,10 @@ internal class NativeCandidateBridge internal constructor(
     private var pendingConnection: Any? = null
     private var pendingCaretOffset: Int = -1
     private var lastPublishedTexts: List<String> = emptyList()
+    private var lastPublishedClipLabel: String? = null
     private val activeByCandidate = IdentityHashMap<Any, BoundCandidate>()
+    private val pasteLock = Any()
+    private val activePasteCandidates = IdentityHashMap<Any, ActiveClipInfo>()
     private val bridgeCallDepth = ThreadLocal<Int>()
 
     @Volatile var isOwningStrip: Boolean = false
@@ -58,6 +67,8 @@ internal class NativeCandidateBridge internal constructor(
     val publishedCount: Int get() = pendingItems.size
     val hostNextWordHooked: Boolean
         get() = resetInputContextMethod != null && emptyExternalEdits != null && asyncFetchSuggestionsMethod != null
+    val pasteChipStyleHooked: Boolean
+        get() = renderStyleField != null && uiDataField != null
 
     fun editorOf(ime: Any?): Any? = if (ime == null) null else runCatching { editorField.get(ime) }.getOrNull()
 
@@ -75,6 +86,7 @@ internal class NativeCandidateBridge internal constructor(
             pendingConnection = null
             pendingCaretOffset = -1
             lastPublishedTexts = emptyList()
+            lastPublishedClipLabel = null
             activeByCandidate.clear()
         }
         isOwningStrip = true
@@ -83,7 +95,7 @@ internal class NativeCandidateBridge internal constructor(
     /**
      * Takes ownership of Gboard's native candidate strip for an active Vietnamese word,
      * tagging published candidates with the exact source word and caret context.
-     * Deduplicates identical candidate lists for the same caret context and releases
+     * Deduplicates identical candidate lists for the same caret & clipboard state and releases
      * ownership cleanly if the reflected host update throws.
      */
     fun publishWord(
@@ -92,6 +104,7 @@ internal class NativeCandidateBridge internal constructor(
         sourceWord: String = "",
         connection: Any? = null,
         caretOffset: Int = -1,
+        activeClipLabel: String? = null,
     ) {
         val editor = editorOf(ime) ?: run {
             resetOwnershipState()
@@ -105,7 +118,9 @@ internal class NativeCandidateBridge internal constructor(
             pendingConnection = connection
             pendingCaretOffset = caretOffset
             lastPublishedTexts = emptyList()
+            lastPublishedClipLabel = activeClipLabel
             activeByCandidate.clear()
+            clearPasteCandidates()
             if (wasShown) {
                 val ok = invokeBridge { textCandidatesUpdated.invoke(editor, false) }
                 if (!ok) {
@@ -119,6 +134,7 @@ internal class NativeCandidateBridge internal constructor(
         }
         val texts = items.map { it.text }
         if (isOwningStrip && stripShown && ime === pendingIme && texts == lastPublishedTexts &&
+            activeClipLabel == lastPublishedClipLabel &&
             sourceWord == pendingSourceWord && connection === pendingConnection && caretOffset == pendingCaretOffset) {
             return
         }
@@ -132,9 +148,19 @@ internal class NativeCandidateBridge internal constructor(
         val ok = invokeBridge { textCandidatesUpdated.invoke(editor, true) }
         if (ok) {
             lastPublishedTexts = texts
+            lastPublishedClipLabel = activeClipLabel
             stripShown = true
         } else {
             resetOwnershipState()
+        }
+    }
+
+    /** Resets Gboard's native Delight5 input context without forcing next-word suggestions. */
+    fun resetHostInputContext(ime: Any) {
+        val reset = resetInputContextMethod
+        val edits = emptyExternalEdits
+        if (reset != null && edits != null) {
+            runCatching { reset.invoke(ime, true, edits, 6) }
         }
     }
 
@@ -166,6 +192,7 @@ internal class NativeCandidateBridge internal constructor(
         val target = ime ?: pendingIme
         val wasShown = stripShown || isOwningStrip
         resetOwnershipState()
+        clearPasteCandidates()
         if (wasShown && target != null) {
             val editor = editorOf(target)
             if (editor != null) {
@@ -177,18 +204,33 @@ internal class NativeCandidateBridge internal constructor(
     /**
      * Called from hooked LatinIme.requestCandidates(maxCount, ...).
      * Returns true when we own the strip (caller suppresses stock Delight5 candidate fetch).
+     * When [activeClip] is present, keeps top Vietnamese suggestions and reserves the rightmost
+     * visible slot for the easy-paste pill.
      */
-    fun handleRequestCandidates(ime: Any, maxCount: Int): Boolean {
+    fun handleRequestCandidates(
+        ime: Any,
+        maxCount: Int,
+        activeClip: ActiveClipInfo? = null,
+        visibleSlots: Int = DEFAULT_VISIBLE_SLOTS,
+    ): Boolean {
         if (!isOwningStrip || ime !== pendingIme) return false
         val editor = editorOf(ime) ?: return false
         val items = pendingItems
         if (items.isEmpty()) {
             activeByCandidate.clear()
+            clearPasteCandidates()
             return invokeBridge { appendTextCandidates.invoke(editor, emptyList<Any>(), null, false) }
         }
-        val limit = if (maxCount > 0) minOf(maxCount, items.size) else items.size
-        val built = ArrayList<Any>(limit)
+        val limit = if (activeClip != null) {
+            val slots = visibleSlots.coerceAtLeast(2)
+            val effectiveMax = if (maxCount > 0) minOf(maxCount, slots) else slots
+            minOf(items.size, maxOf(1, effectiveMax - 1))
+        } else {
+            if (maxCount > 0) minOf(maxCount, items.size) else items.size
+        }
+        val built = ArrayList<Any>(limit + if (activeClip != null) 1 else 0)
         activeByCandidate.clear()
+        clearPasteCandidates()
         val srcWord = pendingSourceWord
         val conn = pendingConnection
         val caret = pendingCaretOffset
@@ -198,6 +240,14 @@ internal class NativeCandidateBridge internal constructor(
             built.add(candidate)
             activeByCandidate[candidate] = BoundCandidate(item, srcWord, conn, caret)
         }
+        if (activeClip != null) {
+            val pastePos = built.size
+            val pasteCand = buildPasteCandidate(activeClip, rank = pastePos, position = pastePos)
+            if (pasteCand != null) {
+                built.add(pasteCand)
+                synchronized(pasteLock) { activePasteCandidates[pasteCand] = activeClip }
+            }
+        }
         if (built.isEmpty()) return false
         return invokeBridge {
             // Pass highlighted=null so Gboard never auto-commits on Space (zero-autocorrect preserved).
@@ -205,9 +255,97 @@ internal class NativeCandidateBridge internal constructor(
         }
     }
 
+    /**
+     * Augments a host-provided candidate batch (Delight5 Vietnamese next-word, or English/other
+     * language mid-word & next-word) with an extra easy-paste pill in the rightmost visible slot.
+     *
+     * Returns null when the batch is empty or an overflow batch (min position > 0), leaving the
+     * host call untouched.
+     */
+    fun injectPasteCandidate(
+        list: List<*>,
+        highlighted: Any?,
+        clip: ActiveClipInfo,
+        visibleSlots: Int = DEFAULT_VISIBLE_SLOTS,
+    ): List<Any>? {
+        val items = list.filterNotNull()
+        if (items.isEmpty()) return null
+        val positions = IntArray(items.size) { idx -> positionOf(items[idx], idx) }
+        var minPos = positions[0]
+        var maxPos = positions[0]
+        for (i in 1 until positions.size) {
+            if (positions[i] < minPos) minPos = positions[i]
+            if (positions[i] > maxPos) maxPos = positions[i]
+        }
+        // Only inject into the primary visible header strip batch (starting at position 0).
+        if (minPos > 0) return null
+
+        val slots = visibleSlots.coerceAtLeast(2)
+        if (items.size < slots) {
+            val pastePos = maxPos + 1
+            val pasteCand = buildPasteCandidate(clip, rank = items.size, position = pastePos) ?: return null
+            synchronized(pasteLock) {
+                activePasteCandidates.clear()
+                activePasteCandidates[pasteCand] = clip
+            }
+            return ArrayList<Any>(items.size + 1).apply {
+                addAll(items)
+                add(pasteCand)
+            }
+        }
+
+        // Visible window: candidates whose position fits in [0, slots).
+        var targetIdx = -1
+        var targetIsHighlighted = true
+        var targetPos = Int.MIN_VALUE
+        for (i in items.indices) {
+            val pos = positions[i]
+            if (pos >= slots) continue
+            val isHl = items[i] === highlighted
+            val better = targetIdx < 0 ||
+                (targetIsHighlighted && !isHl) ||
+                (targetIsHighlighted == isHl && pos >= targetPos)
+            if (better) {
+                targetIdx = i
+                targetIsHighlighted = isHl
+                targetPos = pos
+            }
+        }
+        if (targetIdx < 0) {
+            targetIdx = minOf(slots - 1, items.size - 1)
+            targetPos = positions[targetIdx]
+        }
+        val targetRank = rankOf(items[targetIdx], targetPos)
+        val pasteCand = buildPasteCandidate(clip, rank = targetRank, position = targetPos) ?: return null
+        synchronized(pasteLock) {
+            activePasteCandidates.clear()
+            activePasteCandidates[pasteCand] = clip
+        }
+        return ArrayList<Any>(items).apply { set(targetIdx, pasteCand) }
+    }
+
     fun lookupSelection(candidate: Any?): BoundCandidate? {
         if (candidate == null) return null
         return activeByCandidate[candidate]
+    }
+
+    fun lookupPasteSelection(candidate: Any?): ActiveClipInfo? {
+        if (candidate == null) return null
+        return synchronized(pasteLock) { activePasteCandidates[candidate] }
+    }
+
+    fun clearPasteCandidates() {
+        synchronized(pasteLock) { activePasteCandidates.clear() }
+    }
+
+    private fun positionOf(candidate: Any, fallback: Int): Int {
+        val f = candidatePositionField ?: return fallback
+        return runCatching { f.getInt(candidate) }.getOrDefault(fallback)
+    }
+
+    private fun rankOf(candidate: Any, fallback: Int): Int {
+        val f = candidateRankField ?: return fallback
+        return runCatching { f.getInt(candidate) }.getOrDefault(fallback)
     }
 
     private fun resetOwnershipState() {
@@ -219,6 +357,7 @@ internal class NativeCandidateBridge internal constructor(
         pendingConnection = null
         pendingCaretOffset = -1
         lastPublishedTexts = emptyList()
+        lastPublishedClipLabel = null
         activeByCandidate.clear()
     }
 
@@ -244,7 +383,26 @@ internal class NativeCandidateBridge internal constructor(
         builderBuild.invoke(builder)
     }.getOrNull()
 
+    private fun buildPasteCandidate(clip: ActiveClipInfo, rank: Int, position: Int): Any? = runCatching {
+        val builder = builderCtor.newInstance()
+        textField.set(builder, clip.chipLabel)
+        rankField?.setInt(builder, rank)
+        positionField?.setInt(builder, position)
+        if (typeField != null && recommendationType != null) {
+            typeField.set(builder, recommendationType)
+        }
+        contentDescField?.set(builder, clip.contentDesc)
+        if (renderStyleField != null && uiDataField != null) {
+            renderStyleField.setInt(builder, RENDER_STYLE_CHIP)
+            uiDataField.set(builder, clip.chipLabel)
+        }
+        builderBuild.invoke(builder)
+    }.getOrNull()
+
     companion object {
+        const val DEFAULT_VISIBLE_SLOTS = 3
+        internal const val RENDER_STYLE_CHIP = 9
+        private const val RENDER_STYLE_ICON_HOLDER = 10
         private val TEXT_REGEX = Regex("Candidate : text = '(__GWCS(\\d+)__)'")
         private val RANK_REGEX = Regex(" : rank = (\\d+)")
         private val POS_REGEX = Regex(" : position = (\\d+)")
@@ -308,7 +466,53 @@ internal class NativeCandidateBridge internal constructor(
                 !Modifier.isStatic(it.modifiers) && it.parameterCount == 0 && it.returnType == candidateClass
             }.apply { isAccessible = true }
 
-            // Semantically probe Candidate.Builder fields via Candidate.toString() once at init.
+            val probe = probeBuilderFields(candidateClass, builderClass, builderCtor, builderBuild) ?: return null
+
+            NativeCandidateBridge(
+                editorField = editorField,
+                textCandidatesUpdated = candidatesUpdated,
+                appendTextCandidates = appendText,
+                requestCandidatesMethod = requestCandidates,
+                selectCandidateMethods = selectMethods,
+                resetInputContextMethod = resetInputContext,
+                emptyExternalEdits = emptyExternalEdits,
+                asyncFetchSuggestionsMethod = asyncFetchSuggestions,
+                builderCtor = builderCtor,
+                builderBuild = builderBuild,
+                textField = probe.textField,
+                rankField = probe.rankField,
+                positionField = probe.positionField,
+                typeField = probe.typeField,
+                recommendationType = probe.recommendationType,
+                predictionType = probe.predictionType,
+                renderStyleField = probe.renderStyleField,
+                uiDataField = probe.uiDataField,
+                contentDescField = probe.contentDescField,
+                candidatePositionField = probe.candidatePositionField,
+                candidateRankField = probe.candidateRankField,
+            )
+        }.getOrNull()
+
+        internal data class BuilderProbeResult(
+            val textField: Field,
+            val rankField: Field?,
+            val positionField: Field?,
+            val typeField: Field?,
+            val recommendationType: Any?,
+            val predictionType: Any?,
+            val renderStyleField: Field?,
+            val uiDataField: Field?,
+            val contentDescField: Field?,
+            val candidatePositionField: Field?,
+            val candidateRankField: Field?,
+        )
+
+        internal fun probeBuilderFields(
+            candidateClass: Class<*>,
+            builderClass: Class<*>,
+            builderCtor: Constructor<*>,
+            builderBuild: Method,
+        ): BuilderProbeResult? {
             val probe = builderCtor.newInstance()
             val csFields = builderClass.declaredFields.filter {
                 !Modifier.isStatic(it.modifiers) && it.type == CharSequence::class.java
@@ -318,13 +522,16 @@ internal class NativeCandidateBridge internal constructor(
             val intFields = builderClass.declaredFields.filter {
                 !Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType
             }.onEach { it.isAccessible = true }
-            // Preserve any non-zero default int field (e.g. renderStyle = DEFAULT = 1).
+            val defaultOneIntFields = ArrayList<Field>()
             val probedIntFields = ArrayList<Pair<Int, Field>>()
             intFields.forEachIndexed { idx, f ->
-                if (f.getInt(probe) == 0) {
-                    val marker = 7100 + idx
-                    f.setInt(probe, marker)
-                    probedIntFields.add(marker to f)
+                when (f.getInt(probe)) {
+                    0 -> {
+                        val marker = 7100 + idx
+                        f.setInt(probe, marker)
+                        probedIntFields.add(marker to f)
+                    }
+                    1 -> defaultOneIntFields.add(f)
                 }
             }
 
@@ -343,25 +550,82 @@ internal class NativeCandidateBridge internal constructor(
             val recType = typeField?.type?.enumConstants?.firstOrNull { (it as Enum<*>).name == "RECOMMENDATION" }
             val predType = typeField?.type?.enumConstants?.firstOrNull { (it as Enum<*>).name == "PREDICTION" }
 
-            NativeCandidateBridge(
-                editorField = editorField,
-                textCandidatesUpdated = candidatesUpdated,
-                appendTextCandidates = appendText,
-                requestCandidatesMethod = requestCandidates,
-                selectCandidateMethods = selectMethods,
-                resetInputContextMethod = resetInputContext,
-                emptyExternalEdits = emptyExternalEdits,
-                asyncFetchSuggestionsMethod = asyncFetchSuggestions,
-                builderCtor = builderCtor,
-                builderBuild = builderBuild,
+            // Probe renderStyle (int field defaulting to 1 whose value 9 prints " : renderStyle = CHIP").
+            val renderStyleField = defaultOneIntFields.singleOrNull { f ->
+                runCatching {
+                    val b = builderCtor.newInstance()
+                    f.setInt(b, RENDER_STYLE_CHIP)
+                    builderBuild.invoke(b)?.toString()?.contains(" : renderStyle = CHIP") == true
+                }.getOrDefault(false)
+            }
+
+            // Probe uiData (Object field validated when renderStyle = ICON_HOLDER = 10).
+            val uiDataField = if (renderStyleField != null) {
+                val objFields = builderClass.declaredFields.filter {
+                    !Modifier.isStatic(it.modifiers) && it.type == Any::class.java
+                }.onEach { it.isAccessible = true }
+                objFields.singleOrNull { f ->
+                    runCatching {
+                        val b = builderCtor.newInstance()
+                        renderStyleField.setInt(b, RENDER_STYLE_ICON_HOLDER)
+                        f.set(b, Integer.valueOf(1))
+                        builderBuild.invoke(b) != null
+                    }.getOrDefault(false)
+                }
+            } else null
+
+            // Probe contentDescription String field.
+            val contentDescField = builderClass.declaredFields.filter {
+                !Modifier.isStatic(it.modifiers) && it.type == String::class.java
+            }.onEach { it.isAccessible = true }.singleOrNull { f ->
+                runCatching {
+                    val b = builderCtor.newInstance()
+                    f.set(b, "__GWCD__")
+                    builderBuild.invoke(b)?.toString()?.contains(" : contentDescription = __GWCD__") == true
+                }.getOrDefault(false)
+            }
+
+            // Probe position and rank fields directly on Candidate so appendTextCandidates can read slot positions.
+            var candidatePositionField: Field? = null
+            var candidateRankField: Field? = null
+            if (posField != null || rankField != null) {
+                val posProbe = runCatching {
+                    val b = builderCtor.newInstance()
+                    posField?.setInt(b, 7321)
+                    rankField?.setInt(b, 7320)
+                    builderBuild.invoke(b)
+                }.getOrNull()
+                if (posProbe != null) {
+                    val candIntFields = candidateClass.declaredFields.filter {
+                        !Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType
+                    }.onEach { it.isAccessible = true }
+                    if (posField != null) {
+                        candidatePositionField = candIntFields.singleOrNull {
+                            runCatching { it.getInt(posProbe) == 7321 }.getOrDefault(false)
+                        }
+                    }
+                    if (rankField != null) {
+                        candidateRankField = candIntFields.singleOrNull {
+                            runCatching { it.getInt(posProbe) == 7320 }.getOrDefault(false)
+                        }
+                    }
+                }
+            }
+
+            return BuilderProbeResult(
                 textField = textField,
                 rankField = rankField,
                 positionField = posField,
                 typeField = typeField,
                 recommendationType = recType,
                 predictionType = predType,
+                renderStyleField = renderStyleField,
+                uiDataField = uiDataField,
+                contentDescField = contentDescField,
+                candidatePositionField = candidatePositionField,
+                candidateRankField = candidateRankField,
             )
-        }.getOrNull()
+        }
 
         internal fun findDefaultExternalEdits(editsClass: Class<*>): Any? {
             val staticSelfFields = editsClass.declaredFields.filter {
