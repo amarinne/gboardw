@@ -10,15 +10,15 @@ import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.util.SparseArray
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import com.ez.gboardw.engine.GuardedHost
-import de.robv.android.xposed.IXposedHookLoadPackage
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.callbacks.XC_LoadPackage
+import io.github.libxposed.api.XposedInterface
+import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface
 import java.io.File
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
@@ -28,7 +28,9 @@ import java.util.Locale
 import java.util.Properties
 import org.json.JSONObject
 
-class EngineHook : IXposedHookLoadPackage {
+class EngineHook : XposedModule() {
+    @Volatile private var processName = ""
+    @Volatile private var processHooked = false
     @Volatile private var session: ComposerSession? = null
     @Volatile private var enabled = false
     @Volatile private var configuredIme = ""
@@ -76,89 +78,87 @@ class EngineHook : IXposedHookLoadPackage {
     private var stripSyncGen = 0L
     private var deferredStripRunnable: Runnable? = null
 
-    override fun handleLoadPackage(p: XC_LoadPackage.LoadPackageParam) {
-        if (p.packageName != TARGET || p.processName != TARGET) return
-        XposedBridge.hookMethod(Application::class.java.getDeclaredMethod("attach", Context::class.java),
-            object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val context = param.args[0] as Context
-                    runCatching { initialize(context, p.classLoader) }.onFailure {
-                        resolution = "initialization_failed:" + it.javaClass.simpleName
-                        log(resolution)
-                    }
-                }
-            })
+    override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
+        processName = param.processName
+    }
+
+    override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
+        if (param.packageName != TARGET || processName != TARGET) return
+        if (processHooked) return
+        processHooked = true
+        hook(Application::class.java.getDeclaredMethod("attach", Context::class.java)).intercept { chain ->
+            val result = chain.proceed()
+            val context = chain.args[0] as Context
+            runCatching { initialize(context, param.classLoader) }.onFailure {
+                resolution = "initialization_failed:" + it.javaClass.simpleName
+                log(resolution)
+            }
+            result
+        }
         hookInputMethodServiceUi()
     }
 
     private fun hookInputMethodServiceUi() {
         runCatching {
-            XposedBridge.hookMethod(
-                InputMethodService::class.java.getDeclaredMethod("setInputView", View::class.java),
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val ims = param.thisObject as? InputMethodService ?: return
-                        val view = param.args[0] as? View ?: return
-                        imsRef = WeakReference(ims)
-                        lastInputViewRef = WeakReference(view)
-                        runCatching {
-                            tryAttachStrip(ims, view)
-                            scheduleStripRefresh()
-                        }
+            hook(InputMethodService::class.java.getDeclaredMethod("setInputView", View::class.java)).intercept { chain ->
+                val result = chain.proceed()
+                val ims = chain.thisObject as? InputMethodService
+                val view = chain.args.getOrNull(0) as? View
+                if (ims != null && view != null) {
+                    imsRef = WeakReference(ims)
+                    lastInputViewRef = WeakReference(view)
+                    runCatching {
+                        tryAttachStrip(ims, view)
+                        scheduleStripRefresh()
                     }
                 }
-            )
-            XposedBridge.hookMethod(
-                InputMethodService::class.java.getDeclaredMethod("onWindowShown"),
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val ims = param.thisObject as? InputMethodService ?: return
-                        imsRef = WeakReference(ims)
-                        runCatching {
-                            tryAttachStrip(ims, lastInputViewRef?.get())
-                            scheduleStripRefresh()
-                        }
+                result
+            }
+            hook(InputMethodService::class.java.getDeclaredMethod("onWindowShown")).intercept { chain ->
+                val result = chain.proceed()
+                val ims = chain.thisObject as? InputMethodService
+                if (ims != null) {
+                    imsRef = WeakReference(ims)
+                    runCatching {
+                        tryAttachStrip(ims, lastInputViewRef?.get())
+                        scheduleStripRefresh()
                     }
                 }
-            )
-            XposedBridge.hookMethod(
+                result
+            }
+            hook(
                 InputMethodService::class.java.getDeclaredMethod(
                     "onStartInputView", EditorInfo::class.java, Boolean::class.javaPrimitiveType
-                ),
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val ims = param.thisObject as? InputMethodService ?: return
-                        imsRef = WeakReference(ims)
-                        runCatching {
-                            tryAttachStrip(ims, lastInputViewRef?.get())
-                            scheduleStripRefresh()
-                        }
+                )
+            ).intercept { chain ->
+                val result = chain.proceed()
+                val ims = chain.thisObject as? InputMethodService
+                if (ims != null) {
+                    imsRef = WeakReference(ims)
+                    runCatching {
+                        tryAttachStrip(ims, lastInputViewRef?.get())
+                        scheduleStripRefresh()
                     }
                 }
-            )
-            XposedBridge.hookMethod(
-                InputMethodService::class.java.getDeclaredMethod("onWindowHidden"),
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        runCatching { languagePopup?.dismiss() }
-                    }
-                }
-            )
-            XposedBridge.hookMethod(
+                result
+            }
+            hook(InputMethodService::class.java.getDeclaredMethod("onWindowHidden")).intercept { chain ->
+                runCatching { languagePopup?.dismiss() }
+                chain.proceed()
+            }
+            hook(
                 InputMethodService::class.java.getDeclaredMethod(
                     "onFinishInputView", Boolean::class.javaPrimitiveType
-                ),
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        runCatching {
-                            languagePopup?.dismiss()
-                            lastCommittedWord = ""
-                            predictor?.flushAsync()
-                            scheduleStripRefresh()
-                        }
-                    }
+                )
+            ).intercept { chain ->
+                runCatching {
+                    languagePopup?.dismiss()
+                    lastCommittedWord = ""
+                    predictor?.flushAsync()
+                    scheduleStripRefresh()
                 }
-            )
+                chain.proceed()
+            }
         }.onFailure { log("ui_hook_error:" + it.javaClass.simpleName) }
     }
 
@@ -330,57 +330,57 @@ class EngineHook : IXposedHookLoadPackage {
                 bridge.textCandidatesUpdated.name,
                 Boolean::class.javaPrimitiveType,
             )
-            XposedBridge.hookMethod(updatedMethod, object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (bridge.isInsideBridgeCall) return
-                    val active = session ?: return
-                    if (!enabled || lastLanguage != "vi" || !active.suggestionsAllowed) return
-                    if (param.thisObject !== bridge.editorOf(active.ime)) return
-                    if (bridge.isOwningStrip) {
-                        // Prevent stock Gboard from flashing the toolbar or pushing async
-                        // Backspace candidates while GboardW owns the active Vietnamese word.
-                        param.result = null
-                        return
-                    }
-                    val hasCandidates = param.args.getOrNull(0) == true
-                    if (hasCandidates && (SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
-                        if (Looper.myLooper() == Looper.getMainLooper()) {
-                            if (reclaimIfCaretOnWord(active)) param.result = null
-                        } else {
-                            mainHandler?.post { reclaimIfCaretOnWord(active) }
+            hook(updatedMethod).intercept { chain ->
+                if (!bridge.isInsideBridgeCall) {
+                    val active = session
+                    if (active != null && enabled && lastLanguage == "vi" && active.suggestionsAllowed &&
+                        chain.thisObject === bridge.editorOf(active.ime)) {
+                        if (bridge.isOwningStrip) {
+                            // Prevent stock Gboard from flashing the toolbar or pushing async
+                            // Backspace candidates while GboardW owns the active Vietnamese word.
+                            return@intercept null
+                        }
+                        val hasCandidates = chain.args.getOrNull(0) == true
+                        if (hasCandidates && (SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
+                            if (Looper.myLooper() == Looper.getMainLooper()) {
+                                if (reclaimIfCaretOnWord(active)) return@intercept null
+                            } else {
+                                mainHandler?.post { reclaimIfCaretOnWord(active) }
+                            }
                         }
                     }
                 }
-            })
+                chain.proceed()
+            }
             val appendMethod = editorClass.getMethod(
                 bridge.appendTextCandidates.name,
                 List::class.java,
                 bridge.appendTextCandidates.parameterTypes[1],
                 Boolean::class.javaPrimitiveType,
             )
-            XposedBridge.hookMethod(appendMethod, object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (bridge.isInsideBridgeCall) return
-                    val active = session ?: return
-                    if (!enabled || lastLanguage != "vi" || !active.suggestionsAllowed) return
-                    if (param.thisObject !== bridge.editorOf(active.ime)) return
-                    if (bridge.isOwningStrip) {
-                        param.result = null
-                        return
-                    }
-                    if ((SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
-                        if (Looper.myLooper() == Looper.getMainLooper()) {
-                            val word = active.cursorWord()
-                            if (word.isNotEmpty() && !active.isLiteralMode && !active.isMidWord) {
-                                param.result = null
-                                publishWordCandidates(active, word)
+            hook(appendMethod).intercept { chain ->
+                if (!bridge.isInsideBridgeCall) {
+                    val active = session
+                    if (active != null && enabled && lastLanguage == "vi" && active.suggestionsAllowed &&
+                        chain.thisObject === bridge.editorOf(active.ime)) {
+                        if (bridge.isOwningStrip) {
+                            return@intercept null
+                        }
+                        if ((SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
+                            if (Looper.myLooper() == Looper.getMainLooper()) {
+                                val word = active.cursorWord()
+                                if (word.isNotEmpty() && !active.isLiteralMode && !active.isMidWord) {
+                                    publishWordCandidates(active, word)
+                                    return@intercept null
+                                }
+                            } else {
+                                mainHandler?.post { reclaimIfCaretOnWord(active) }
                             }
-                        } else {
-                            mainHandler?.post { reclaimIfCaretOnWord(active) }
                         }
                     }
                 }
-            })
+                chain.proceed()
+            }
             editorCandidatesHooked = true
         }
     }
@@ -534,35 +534,34 @@ class EngineHook : IXposedHookLoadPackage {
     }
 
     private fun install(access: Access, synchronous: Boolean) {
-        val hooks = mutableListOf<XC_MethodHook.Unhook>()
+        val hooks = mutableListOf<XposedInterface.HookHandle>()
         val localeField = access.field("locale")
         val definitionField = access.field("definition")
         val managerField = access.field("manager")
         try {
-            hooks += XposedBridge.hookMethod(access.method("activate"), object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    runCatching { endSession(false) }.onFailure { failSession(it) }
-                }
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    if (param.hasThrowable()) return
+            hooks += hook(access.method("activate")).intercept { chain ->
+                runCatching { endSession(false) }.onFailure { failSession(it) }
+                val result = chain.proceed()
+                val ime = chain.thisObject
+                if (ime != null) {
                     runCatching {
-                        val lang = (localeField.get(param.thisObject) as Locale).language
-                        val definition = definitionField.get(param.thisObject)
+                        val lang = (localeField.get(ime) as Locale).language
+                        val definition = definitionField.get(ime)
                         val imeId = HostProfile.imeId(requireNotNull(definition))
                         lastLanguage = lang
                         lastIme = imeId
                         lastCommittedWord = ""
                         mainHandler?.post { stripBar?.clearLanguageLoading() }
-                        val editor = param.args[0] as EditorInfo
+                        val editor = chain.args[0] as EditorInfo
                         if (enabled && lang == "vi" && imeId == configuredIme && InputPolicy.supportsField(editor.inputType)) {
                             val suggestionsAllowed = InputPolicy.supportsSuggestions(editor.inputType)
                             if (suggestionsAllowed) {
-                                nativeCandidates?.let { ensureEditorCandidateHooks(param.thisObject, it) }
+                                nativeCandidates?.let { ensureEditorCandidateHooks(ime, it) }
                             }
                             var created: ComposerSession? = null
                             created = ComposerSession(
-                                ime = param.thisObject,
-                                manager = requireNotNull(managerField.get(param.thisObject)),
+                                ime = ime,
+                                manager = requireNotNull(managerField.get(ime)),
                                 access = access,
                                 suggestionsAllowed = suggestionsAllowed,
                                 onStateChange = { created?.let(::onComposerStateChanged) },
@@ -577,30 +576,32 @@ class EngineHook : IXposedHookLoadPackage {
                                 onExternalContextChanged = {
                                     cancelDeferredStripSync()
                                     lastCommittedWord = ""
-                                    nativeCandidates?.clear(param.thisObject)
+                                    nativeCandidates?.clear(ime)
                                 },
                             ) { callback ->
-                                GuardedHost(AndroidEditor(param.thisObject, callback, access))
+                                GuardedHost(AndroidEditor(ime, callback, access))
                             }
                             session = created
                         }
                         scheduleStripRefresh()
                     }.onFailure { failSession(it) }
                 }
-            })
-            hooks += XposedBridge.hookMethod(access.method("deactivate"), object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val current = session ?: return
-                    if (current.ime !== param.thisObject) return
+                result
+            }
+            hooks += hook(access.method("deactivate")).intercept { chain ->
+                val current = session
+                if (current != null && current.ime === chain.thisObject) {
                     runCatching { endSession(true) }.onFailure { failSession(it) }
                 }
-            })
-            hooks += XposedBridge.hookMethod(access.method("handle"), object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val current = session ?: return
-                    if (current.ime !== param.thisObject) return
+                chain.proceed()
+            }
+            hooks += hook(access.method("handle")).intercept { chain ->
+                var handled = false
+                val current = session
+                if (current != null && current.ime === chain.thisObject) {
                     runCatching {
-                        if (current.isBackspacePress(param.args[0])) {
+                        val event = chain.args[0]
+                        if (current.isBackspacePress(event)) {
                             lastHostCandidateTapMs = 0L
                             if (current.suggestionsAllowed && current.currentWord.isEmpty()) {
                                 // Pre-claim ownership before stock Backspace executes so off-main
@@ -608,48 +609,50 @@ class EngineHook : IXposedHookLoadPackage {
                                 nativeCandidates?.claimStripForWord(current.ime)
                             }
                         }
-                        if (current.beforeHostHandle(param.args[0])) param.result = true
+                        handled = current.beforeHostHandle(event)
                     }.onFailure { failSession(it) }
                 }
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val current = session ?: return
-                    if (current.ime !== param.thisObject || param.hasThrowable() || !current.suggestionsAllowed) return
-                    if (runCatching { current.isBackspacePress(param.args[0]) }.getOrDefault(false) &&
-                        current.currentWord.isEmpty()) {
+                val result = if (handled) true else chain.proceed()
+                val after = session
+                if (after != null && after.ime === chain.thisObject && after.suggestionsAllowed) {
+                    if (runCatching { after.isBackspacePress(chain.args[0]) }.getOrDefault(false) &&
+                        after.currentWord.isEmpty()) {
                         scheduleDeferredStripSync(triggerHostNextWord = false, refreshBefore = true)
                     }
                 }
-            })
-            hooks += XposedBridge.hookMethod(access.method("accept"), object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val current = session ?: return
-                    if (current.manager !== param.thisObject) return
-                    runCatching {
-                        current.overrideAccept(param.args[0])?.let { param.result = it }
-                    }.onFailure { failSession(it) }
+                result
+            }
+            hooks += hook(access.method("accept")).intercept { chain ->
+                val current = session
+                if (current != null && current.manager === chain.thisObject) {
+                    val override = runCatching { current.overrideAccept(chain.args[0]) }
+                        .onFailure { failSession(it) }
+                        .getOrNull()
+                    if (override != null) return@intercept override
                 }
-            })
-            hooks += XposedBridge.hookMethod(access.method("dispatch"), object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val current = session ?: return
-                    if (current.manager !== param.thisObject) return
-                    runCatching {
-                        current.beforeDispatch(param.args[0])?.let { param.result = it }
-                    }.onFailure { failSession(it) }
+                chain.proceed()
+            }
+            hooks += hook(access.method("dispatch")).intercept { chain ->
+                val current = session
+                if (current != null && current.manager === chain.thisObject) {
+                    val override = runCatching { current.beforeDispatch(chain.args[0]) }
+                        .onFailure { failSession(it) }
+                        .getOrNull()
+                    if (override != null) return@intercept override
                 }
-            })
+                chain.proceed()
+            }
             // Disable Gboard's 300-500ms post-typing globe-key throttle cleanly at the source
             // without touching SoftKeyboardView touch press/release dispatch.
             runCatching {
                 val target = GlobeThrottlePolicy.findLatinThrottleConfig(access.method("handle").declaringClass)
                 if (target != null) {
                     val (configMethod, ignoreField) = target
-                    hooks += XposedBridge.hookMethod(configMethod, object : XC_MethodHook() {
-                        override fun afterHookedMethod(param: MethodHookParam) {
-                            val cfg = param.result ?: return
-                            runCatching { ignoreField.setFloat(cfg, 0.0f) }
-                        }
-                    })
+                    hooks += hook(configMethod).intercept { chain ->
+                        val cfg = chain.proceed()
+                        if (cfg != null) runCatching { ignoreField.setFloat(cfg, 0.0f) }
+                        cfg
+                    }
                     globeThrottleLatinHooked = true
                 }
             }
@@ -660,25 +663,26 @@ class EngineHook : IXposedHookLoadPackage {
                 if (initMethod != null) {
                     val mapField = GlobeThrottlePolicy.findKeyThrottlerSparseArray(initMethod.declaringClass)
                     if (mapField != null) {
-                        hooks += XposedBridge.hookMethod(initMethod, object : XC_MethodHook() {
-                            override fun afterHookedMethod(param: MethodHookParam) {
-                                val holder = param.thisObject ?: return
+                        hooks += hook(initMethod).intercept { chain ->
+                            val result = chain.proceed()
+                            val holder = chain.thisObject
+                            if (holder != null) {
                                 runCatching {
                                     (mapField.get(holder) as? SparseArray<*>)?.delete(GlobeThrottlePolicy.GLOBE_KEY_CODE)
                                 }
                             }
-                        })
+                            result
+                        }
                         cjkHooked = true
                     }
                 }
                 if (intervalMethod != null) {
-                    hooks += XposedBridge.hookMethod(intervalMethod, object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            if (param.args.getOrNull(0) == GlobeThrottlePolicy.GLOBE_KEY_CODE) {
-                                param.result = 0L
-                            }
+                    hooks += hook(intervalMethod).intercept { chain ->
+                        if (chain.args.getOrNull(0) == GlobeThrottlePolicy.GLOBE_KEY_CODE) {
+                            return@intercept 0L
                         }
-                    })
+                        chain.proceed()
+                    }
                     cjkHooked = true
                 }
                 globeThrottleCjkHooked = cjkHooked
@@ -692,49 +696,45 @@ class EngineHook : IXposedHookLoadPackage {
                         "com.google.android.libraries.inputmethod.widgets.SoftKeyboardView", false, loader
                     )
                     val dispatchTouch = softKeyboardView.getDeclaredMethod("dispatchTouchEvent", MotionEvent::class.java)
-                    hooks += XposedBridge.hookMethod(dispatchTouch, object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            val view = param.thisObject as? View ?: return
-                            val ev = param.args[0] as? MotionEvent ?: return
-                            if (runCatching { ensureLanguagePopup().onTouch(view, ev) }.getOrDefault(false)) {
-                                param.result = true
-                            }
+                    hooks += hook(dispatchTouch).intercept { chain ->
+                        val view = chain.thisObject as? View
+                        val ev = chain.args.getOrNull(0) as? MotionEvent
+                        if (view != null && ev != null &&
+                            runCatching { ensureLanguagePopup().onTouch(view, ev) }.getOrDefault(false)) {
+                            return@intercept true
                         }
-                    })
+                        chain.proceed()
+                    }
                 }
             }
             runCatching {
                 val expired = access.optionalMethod("autoPasteExpired")
                 val dismiss = access.optionalMethod("autoPasteDismiss")
                 if (expired != null && dismiss != null) {
-                    hooks += XposedBridge.hookMethod(expired, object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            // Keep Gboard's native clipboard paste chip alive beyond the 2-minute stock timeout.
-                            param.result = false
+                    hooks += hook(expired).intercept {
+                        // Keep Gboard's native clipboard paste chip alive beyond the 2-minute stock timeout.
+                        false
+                    }
+                    hooks += hook(dismiss).intercept { chain ->
+                        val code = chain.args.getOrNull(0) as? Int
+                        if (code != null && NativeAutoPastePolicy.shouldSuppressDismiss(code)) {
+                            return@intercept null
                         }
-                    })
-                    hooks += XposedBridge.hookMethod(dismiss, object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            val code = (param.args.getOrNull(0) as? Int) ?: return
-                            if (NativeAutoPastePolicy.shouldSuppressDismiss(code)) {
-                                param.result = null
-                            }
-                        }
-                    })
+                        chain.proceed()
+                    }
                     // Rewire native text & image paste chip clicks so active VN preedit finishes cleanly first.
                     val helperClass = expired.declaringClass
                     helperClass.declaredMethods.filter {
                         !Modifier.isStatic(it.modifiers) && it.returnType == Void.TYPE &&
                             it.parameterCount == 3 && it.parameterTypes[0] == View::class.java
                     }.forEach { clickMethod ->
-                        hooks += XposedBridge.hookMethod(clickMethod, object : XC_MethodHook() {
-                            override fun beforeHookedMethod(param: MethodHookParam) {
-                                runCatching { session?.beforeExternalPaste() }
-                                clipsPasted++
-                                lastCommittedWord = ""
-                                scheduleStripRefresh()
-                            }
-                        })
+                        hooks += hook(clickMethod).intercept { chain ->
+                            runCatching { session?.beforeExternalPaste() }
+                            clipsPasted++
+                            lastCommittedWord = ""
+                            scheduleStripRefresh()
+                            chain.proceed()
+                        }
                     }
                     nativePasteHooked = true
                 }
@@ -743,35 +743,36 @@ class EngineHook : IXposedHookLoadPackage {
                 val bridge = NativeCandidateBridge.from(access)
                 if (bridge != null) {
                     nativeCandidates = bridge
-                    hooks += XposedBridge.hookMethod(bridge.requestCandidatesMethod, object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            val active = session ?: return
-                            if (active.ime !== param.thisObject || !active.suggestionsAllowed) return
-                            val maxCount = (param.args.getOrNull(0) as? Int) ?: 6
-                            if (runCatching { bridge.handleRequestCandidates(param.thisObject, maxCount) }.getOrDefault(false)) {
-                                param.result = null
+                    hooks += hook(bridge.requestCandidatesMethod).intercept { chain ->
+                        val active = session
+                        val ime = chain.thisObject
+                        if (active != null && active.ime === ime && active.suggestionsAllowed) {
+                            val maxCount = (chain.args.getOrNull(0) as? Int) ?: 6
+                            if (runCatching { bridge.handleRequestCandidates(ime, maxCount) }.getOrDefault(false)) {
+                                return@intercept null
                             }
                         }
-                    })
+                        chain.proceed()
+                    }
                     bridge.selectCandidateMethods.forEach { selectMethod ->
-                        hooks += XposedBridge.hookMethod(selectMethod, object : XC_MethodHook() {
-                            override fun beforeHookedMethod(param: MethodHookParam) {
-                                val active = session ?: return
-                                if (active.ime !== param.thisObject || !active.suggestionsAllowed) return
-                                val bound = bridge.lookupSelection(param.args.getOrNull(0))
+                        hooks += hook(selectMethod).intercept { chain ->
+                            val active = session
+                            if (active != null && active.ime === chain.thisObject && active.suggestionsAllowed) {
+                                val bound = bridge.lookupSelection(chain.args.getOrNull(0))
                                 if (bound == null) {
                                     // User tapped a stock Gboard candidate (e.g., Delight5 next-word prediction).
-                                    if (param.args.getOrNull(1) == true) {
+                                    if (chain.args.getOrNull(1) == true) {
                                         lastHostCandidateTapMs = SystemClock.uptimeMillis()
                                     }
-                                    return
+                                    return@intercept chain.proceed()
                                 }
-                                param.result = null
-                                if (param.args.getOrNull(1) == true) {
+                                if (chain.args.getOrNull(1) == true) {
                                     runCatching { handleSuggestionTap(bound) }
                                 }
+                                return@intercept null
                             }
-                        })
+                            chain.proceed()
+                        }
                     }
                 }
             }
@@ -813,9 +814,10 @@ class EngineHook : IXposedHookLoadPackage {
         runCatching { endSession(false) }
         log("session unavailable " + error.javaClass.simpleName)
     }
-    private fun log(value: String) = XposedBridge.log("GboardW: $value")
+    private fun log(value: String) = log(Log.INFO, LOG_TAG, value)
 
     companion object {
+        const val LOG_TAG = "GboardW"
         const val TARGET = "com.google.android.inputmethod.latin"
         const val DIAGNOSTIC = "com.ez.gboardw.DIAGNOSTIC"
         const val CONFIGURE = "com.ez.gboardw.CONFIGURE"

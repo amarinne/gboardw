@@ -48,8 +48,8 @@ android {
         applicationId = "com.ez.gboardw"
         minSdk = 31
         targetSdk = 36
-        versionCode = 23
-        versionName = "0.8.4"
+        versionCode = 24
+        versionName = "0.9.0"
         buildConfigField("String", "BUILD_ID", "\"$buildId\"")
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
@@ -118,14 +118,16 @@ val buildHostNative by tasks.registering {
 
 dependencies {
     implementation("org.luckypray:dexkit:2.2.0")
-    compileOnly("de.robv.android.xposed:api:82")
+    compileOnly("io.github.libxposed:api:102.0.0")
     testImplementation("junit:junit:4.13.2")
 }
 val verifyPublicTree by tasks.registering(Exec::class) {
     inputs.file(file("src/test/python/verify_tree.py"))
     inputs.file(rootProject.file("README.md"))
     inputs.file(file("build.gradle.kts"))
-    inputs.file(file("src/main/assets/xposed_init"))
+    inputs.file(file("src/main/resources/META-INF/xposed/module.prop"))
+    inputs.file(file("src/main/resources/META-INF/xposed/java_init.list"))
+    inputs.file(file("src/main/resources/META-INF/xposed/scope.list"))
     inputs.file(file("src/test/python/verify_package.py"))
     commandLine(
         providers.environmentVariable("PYTHON").orElse("python3").get(),

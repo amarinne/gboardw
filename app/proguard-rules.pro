@@ -4,5 +4,5 @@
 -keep enum com.ez.gboardw.hook.Status { *; }
 -keep class com.ez.gboardw.engine.NativeEngine { *; }
 -keep class org.luckypray.dexkit.** { *; }
--dontwarn de.robv.android.xposed.**
+-dontwarn io.github.libxposed.annotation.**
 -dontwarn dalvik.system.**

@@ -13,9 +13,31 @@ app_id = re.search(r'applicationId\s*=\s*"([^"]+)"', gradle)
 if not app_id or app_id.group(1) != "com.ez.gboardw":
     errors.append(f"applicationId must be com.ez.gboardw (found: {app_id.group(1) if app_id else None})")
 
-xposed_init = (root / "app/src/main/assets/xposed_init").read_text(encoding="utf-8").strip()
-if xposed_init != "com.ez.gboardw.hook.EngineHook":
-    errors.append(f"xposed_init must be com.ez.gboardw.hook.EngineHook (found: {xposed_init!r})")
+legacy_init = root / "app/src/main/assets/xposed_init"
+if legacy_init.exists():
+    errors.append("Legacy app/src/main/assets/xposed_init must not exist")
+
+xposed_dir = root / "app/src/main/resources/META-INF/xposed"
+java_init = (xposed_dir / "java_init.list").read_text(encoding="utf-8").strip()
+if java_init != "com.ez.gboardw.hook.EngineHook":
+    errors.append(f"META-INF/xposed/java_init.list must be com.ez.gboardw.hook.EngineHook (found: {java_init!r})")
+
+scope_list = (xposed_dir / "scope.list").read_text(encoding="utf-8").strip()
+if scope_list != "com.google.android.inputmethod.latin":
+    errors.append(f"META-INF/xposed/scope.list must be com.google.android.inputmethod.latin (found: {scope_list!r})")
+
+module_prop_raw = (xposed_dir / "module.prop").read_text(encoding="utf-8")
+module_prop = dict(
+    line.split("=", 1) for line in module_prop_raw.splitlines() if line.strip() and not line.strip().startswith("#")
+)
+if int(module_prop.get("minApiVersion", "0")) < 101:
+    errors.append(f"META-INF/xposed/module.prop minApiVersion must be >= 101 (found: {module_prop.get('minApiVersion')!r})")
+if int(module_prop.get("targetApiVersion", "0")) < 101:
+    errors.append(f"META-INF/xposed/module.prop targetApiVersion must be >= 101 (found: {module_prop.get('targetApiVersion')!r})")
+
+manifest_text = (root / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+if "xposedmodule" in manifest_text or "xposedminversion" in manifest_text:
+    errors.append("AndroidManifest.xml must not contain legacy xposedmodule/xposedminversion metadata")
 
 for check_path in [gradle_path, *(p for p in (root / "app/src/main").rglob("*") if p.is_file())]:
     try:
