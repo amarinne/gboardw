@@ -34,7 +34,7 @@ internal class LanguagePopupMenu(
     private val activeLanguageProvider: () -> String,
     private val onSwitching: (LanguageOption) -> Unit,
     private val onSwitched: () -> Unit,
-    private val onSelectOption: ((LanguageOption, List<LanguageOption>) -> Boolean)? = null,
+    private val onSelectOption: ((LanguageOption, List<LanguageOption>) -> PairOutcome)? = null,
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private var globeIdsResolved = false
@@ -129,10 +129,11 @@ internal class LanguagePopupMenu(
                     val idx = hoveredIndex
                     if (idx in currentOptions.indices && draggedOutOfGlobe) {
                         val chosen = currentOptions[idx]
+                        val snapshot = currentOptions
                         dismiss()
                         // Defer switching until after dispatchTouchEvent unwinds so Gboard's
                         // view hierarchy and touch state machine are never torn down re-entrantly.
-                        handler.post { performSwitch(chosen) }
+                        handler.post { performSwitch(chosen, snapshot) }
                     } else if (draggedOutOfGlobe) {
                         // Released outside any cell after dragging -> cancel.
                         dismiss()
@@ -223,8 +224,9 @@ internal class LanguagePopupMenu(
                     isClickable = true
                     isFocusable = false
                     setOnClickListener {
+                        val snapshot = currentOptions
                         dismiss()
-                        performSwitch(opt)
+                        performSwitch(opt, snapshot)
                     }
                 }
                 val codeTv = TextView(ctx).apply {
@@ -284,6 +286,11 @@ internal class LanguagePopupMenu(
             setOnDismissListener {
                 popupActiveFromHold = false
                 hoveredIndex = -1
+                popup = null
+                cellViews.clear()
+                cellCodeViews.clear()
+                cellSubViews.clear()
+                currentOptions = emptyList()
             }
         }
         runCatching {
@@ -346,19 +353,25 @@ internal class LanguagePopupMenu(
         }
     }
 
-    private fun performSwitch(option: LanguageOption) {
+    private fun performSwitch(option: LanguageOption, optionsSnapshot: List<LanguageOption> = emptyList()) {
         val switcher = switcherProvider() ?: return
         val activeLang = activeLanguageProvider()
-        val options = currentOptions.ifEmpty {
-            switcher.listOptions(fallbackActiveLang = activeLang, activeLangOverride = activeLang)
+        val options = optionsSnapshot.ifEmpty {
+            currentOptions.ifEmpty {
+                switcher.listOptions(fallbackActiveLang = activeLang, activeLangOverride = activeLang)
+            }
         }
-        if (onSelectOption?.invoke(option, options) == true) {
-            return
-        }
-        if (!option.isActive) {
-            onSwitching(option)
+        val selector = onSelectOption
+        if (selector != null) {
+            when (selector.invoke(option, options)) {
+                PairOutcome.Handled, PairOutcome.Failed -> return
+                PairOutcome.Passthrough -> { /* fall through to stock switch below */ }
+            }
         }
         if (switcher.switchTo(option.entry)) {
+            if (!option.isActive) {
+                onSwitching(option)
+            }
             onSwitched()
         }
     }

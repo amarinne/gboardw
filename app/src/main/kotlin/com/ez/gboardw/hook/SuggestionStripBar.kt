@@ -34,6 +34,7 @@ internal class SuggestionStripBar {
     private var idsResolved = false
     private var headerId = 0
     private var lastAttachReason = "unattached"
+    @Volatile private var cachedSlots: Int = NativeCandidateBridge.DEFAULT_VISIBLE_SLOTS
 
     private val loadingTimeoutRunnable = Runnable { clearLanguageLoading() }
     private val loadingDelayRunnable = Runnable { showLanguageLoadingNow() }
@@ -78,6 +79,7 @@ internal class SuggestionStripBar {
         headerHolderRef = WeakReference(headerHolder)
         loadingTrack = track
         lastAttachReason = "ok"
+        candidateSlotCount()
         return true
     }
 
@@ -92,6 +94,9 @@ internal class SuggestionStripBar {
         loadingThumb = null
     }
 
+    /** Thread-safe cached slot count for off-main callers (never walks Android Views). */
+    fun cachedSlotCount(): Int = cachedSlots
+
     /**
      * Returns the visible candidate slot count of Gboard's LatinFixedCountCandidatesHolderView
      * (typically 3 on phones, 5 on unfolded foldables/tablets), defaulting to 3 when unattached.
@@ -99,12 +104,12 @@ internal class SuggestionStripBar {
     fun candidateSlotCount(): Int {
         val cached = candidateHolderRef?.get()
         if (cached != null && cached.isAttachedToWindow && cached.childCount >= 2) {
-            return cached.childCount.coerceIn(2, 9)
+            return cached.childCount.coerceIn(2, 9).also { cachedSlots = it }
         }
-        val header = headerHolderRef?.get() ?: return 3
-        val found = findCandidateHolder(header) ?: return 3
+        val header = headerHolderRef?.get() ?: return cachedSlots
+        val found = findCandidateHolder(header) ?: return cachedSlots
         candidateHolderRef = WeakReference(found)
-        return found.childCount.coerceIn(2, 9)
+        return found.childCount.coerceIn(2, 9).also { cachedSlots = it }
     }
 
     private fun findCandidateHolder(node: View): ViewGroup? {

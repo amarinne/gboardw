@@ -36,8 +36,8 @@ with zipfile.ZipFile(apk) as z:
 manifest = E.fromstring(inspect('manifest','print'))
 ns = '{http://schemas.android.com/apk/res/android}'
 assert manifest.attrib['package'] == 'com.ez.gboardw'
-assert manifest.attrib[ns+'versionCode'] == '24'
-assert manifest.attrib[ns+'versionName'] == '0.9.0'
+assert manifest.attrib[ns+'versionCode'] == '25'
+assert manifest.attrib[ns+'versionName'] == '0.9.1'
 app = manifest.find('application')
 assert app.attrib.get(ns+'description'), 'Missing android:description on <application>'
 metadata = {n.attrib[ns+'name']:n.attrib.get(ns+'value',n.attrib.get(ns+'resource')) for n in app.findall('meta-data')}
@@ -50,7 +50,7 @@ assert not any(name.startswith('org.junit.') for name in classes), 'Test API was
 assert 'com.ez.gboardw.hook.EngineHook' in classes
 assert 'com.ez.gboardw.engine.NativeEngine' in classes
 output.write_text(json.dumps({'apk_sha256':hashlib.file_digest(apk.open('rb'),'sha256').hexdigest(),
-    'package':'com.ez.gboardw','version':'0.9.0','version_code':24,'entrypoint':'com.ez.gboardw.hook.EngineHook',
+    'package':'com.ez.gboardw','version':'0.9.1','version_code':25,'entrypoint':'com.ez.gboardw.hook.EngineHook',
     'native_libraries':libraries,'module_prop':module_prop,'xposed_metadata':metadata,'xposed_api_bundled':False,
     'test_api_bundled':False,'installed':False},indent=2)+'\n')
 print('APK entrypoint, libxposed metadata, both native ABIs, and compile-only API separation verified')

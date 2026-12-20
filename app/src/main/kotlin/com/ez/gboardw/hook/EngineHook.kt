@@ -90,9 +90,14 @@ class EngineHook : XposedModule() {
     private val fastPair = FastPairSwitcher()
     private var spacebarController: SpacebarLabelController? = null
     @Volatile private var pendingSwitchLocale: Locale? = null
+    @Volatile private var prevSwitchLocale: Locale? = null
     private var lastCommittedWord = ""
     private var stripSyncGen = 0L
+    private var toggleGen = 0L
     private var deferredStripRunnable: Runnable? = null
+    private var deferredToggleRunnable: Runnable? = null
+    private var pendingExplicitViToEnSwitch = false
+    @Volatile private var lastFacilitatorRef: WeakReference<Any>? = null
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         processName = param.processName
@@ -125,6 +130,9 @@ class EngineHook : XposedModule() {
                     lastInputViewRef = WeakReference(view)
                     runCatching {
                         tryAttachStrip(ims, view)
+                        if (isVirtualViActive()) {
+                            spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = view)
+                        }
                         scheduleStripRefresh()
                     }
                 }
@@ -137,6 +145,10 @@ class EngineHook : XposedModule() {
                     imsRef = WeakReference(ims)
                     runCatching {
                         tryAttachStrip(ims, lastInputViewRef?.get())
+                        autoPaste?.activeClipInfo(activeEditorInfo)
+                        if (isVirtualViActive()) {
+                            spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get())
+                        }
                         scheduleStripRefresh()
                     }
                 }
@@ -153,13 +165,20 @@ class EngineHook : XposedModule() {
                     imsRef = WeakReference(ims)
                     runCatching {
                         tryAttachStrip(ims, lastInputViewRef?.get())
+                        autoPaste?.activeClipInfo(activeEditorInfo)
+                        if (isVirtualViActive()) {
+                            spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get())
+                        }
                         scheduleStripRefresh()
                     }
                 }
                 result
             }
             hook(InputMethodService::class.java.getDeclaredMethod("onWindowHidden")).intercept { chain ->
-                runCatching { languagePopup?.dismiss() }
+                runCatching {
+                    languagePopup?.dismiss()
+                    stripBar?.clearLanguageLoading()
+                }
                 chain.proceed()
             }
             hook(
@@ -168,7 +187,10 @@ class EngineHook : XposedModule() {
                 )
             ).intercept { chain ->
                 runCatching {
+                    cancelDeferredToggle()
                     languagePopup?.dismiss()
+                    stripBar?.clearLanguageLoading()
+                    autoPaste?.clearCachedClip()
                     lastCommittedWord = ""
                     predictor?.flushAsync()
                     scheduleStripRefresh()
@@ -197,14 +219,24 @@ class EngineHook : XposedModule() {
     private fun isVirtualViActive(): Boolean =
         enabled && lastLanguage == "en" && fastPair.virtualViMode
 
+    private fun isVirtualViOrPending(): Boolean =
+        isVirtualViActive() || (enabled && fastPair.pendingVirtualViOnEnActivate == true &&
+            (lastLanguage == "en" || pendingSwitchLocale?.language?.equals("en", ignoreCase = true) == true))
+
+    private fun liveHostLanguage(switcher: LanguageSwitcher?): String {
+        val current = switcher?.currentLocale()?.language?.lowercase(Locale.ROOT)
+        return if (!current.isNullOrEmpty()) current else lastLanguage
+    }
+
     private fun ensureLanguagePopup(): LanguagePopupMenu {
         languagePopup?.let { return it }
         return LanguagePopupMenu(
             switcherProvider = { languageSwitcher },
-            activeLanguageProvider = { fastPair.effectiveLanguage(lastLanguage) },
+            activeLanguageProvider = { fastPair.effectiveLanguage(liveHostLanguage(languageSwitcher)) },
             onSwitching = { option ->
                 if (option.langTag != "vi") {
-                    runCatching { endSession(true) }
+                    val explicitViToEn = isEffectivelyVi() && option.langTag == "en"
+                    runCatching { endSession(finish = true, finishForSwitch = explicitViToEn) }
                 }
                 mainHandler?.post {
                     runCatching {
@@ -216,15 +248,12 @@ class EngineHook : XposedModule() {
             onSwitched = { scheduleStripRefresh() },
             onSelectOption = { chosen, options ->
                 val switcher = languageSwitcher
-                if (switcher == null) false
+                if (switcher == null) PairOutcome.Passthrough
                 else {
-                    val liveHostLang = if (lastLanguage == "en" && activeImeRef?.get() == null) {
-                        ""
-                    } else {
-                        lastLanguage
-                    }
-                    val action = fastPair.onPopupSelect(enabled, liveHostLang, chosen, options)
-                    executePairAction(action, switcher, showLoader = true)
+                    val liveHostLang = liveHostLanguage(switcher)
+                    val currentEntry = switcher.currentEntry()
+                    val tx = fastPair.planPopupSelect(enabled, liveHostLang, chosen, options, currentEntry)
+                    executePairTransaction(tx, switcher, showLoader = true, liveHostLang = liveHostLang)
                 }
             },
         ).also { languagePopup = it }
@@ -235,6 +264,7 @@ class EngineHook : XposedModule() {
         access: Access,
         managerField: Field,
         suggestionsAllowed: Boolean,
+        learningAllowed: Boolean,
     ): ComposerSession {
         var created: ComposerSession? = null
         created = ComposerSession(
@@ -242,12 +272,16 @@ class EngineHook : XposedModule() {
             manager = requireNotNull(managerField.get(ime)),
             access = access,
             suggestionsAllowed = suggestionsAllowed,
+            learningAllowed = learningAllowed,
             onStateChange = { created?.let(::onComposerStateChanged) },
             onWordCommitted = { prev, word ->
                 lastCommittedWord = word
-                predictor?.recordPair(prev, word)
+                if (learningAllowed && prev.isNotEmpty() && word.isNotEmpty()) {
+                    predictor?.recordPair(prev, word)
+                }
             },
             onSpaceCommitted = { scheduleDeferredStripSync(triggerHostNextWord = true) },
+            onBoundaryReset = { lastCommittedWord = "" },
             onSuggestionUndone = { prev ->
                 lastCommittedWord = prev
             },
@@ -262,65 +296,135 @@ class EngineHook : XposedModule() {
         return created
     }
 
-    private fun performInstantPairToggle(toVi: Boolean) {
+    private fun cancelDeferredToggle() {
+        toggleGen++
+        deferredToggleRunnable?.let { mainHandler?.removeCallbacks(it) }
+        deferredToggleRunnable = null
+    }
+
+    private fun performInstantPairToggle(toVi: Boolean, liveHostLang: String = lastLanguage) {
         val startNs = System.nanoTime()
+        cancelDeferredToggle()
+        val gen = toggleGen
+        if (lastLanguage.isEmpty() && liveHostLang == "en") {
+            lastLanguage = "en"
+        }
         val ime = activeImeRef?.get() ?: session?.ime
-        val editor = activeEditorInfo
+        val capturedEditor = activeEditorInfo
+        val capturedConn = runCatching { imsRef?.get()?.currentInputConnection }.getOrNull()
         val access = installedAccess
         val mgrField = managerFieldRef
         if (toVi) {
-            runCatching { imsRef?.get()?.currentInputConnection?.finishComposingText() }
+            cancelDeferredStripSync()
             if (ime != null) {
-                nativeCandidates?.clear(ime)
-                nativeCandidates?.resetHostInputContext(ime)
+                nativeCandidates?.let { ensureEditorCandidateHooks(ime, it) }
             }
-            if (session == null && ime != null && editor != null && access != null && mgrField != null &&
-                InputPolicy.supportsField(editor.inputType)) {
-                val suggestionsAllowed = InputPolicy.supportsSuggestions(editor.inputType)
-                if (suggestionsAllowed) {
-                    nativeCandidates?.let { ensureEditorCandidateHooks(ime, it) }
+            if (session == null && ime != null && capturedEditor != null && access != null && mgrField != null &&
+                InputPolicy.supportsField(capturedEditor.inputType)) {
+                val suggestionsAllowed = InputPolicy.supportsSuggestions(capturedEditor.inputType)
+                val learningAllowed = InputPolicy.supportsLearning(capturedEditor.inputType, capturedEditor.imeOptions)
+                session = createSessionFor(ime, access, mgrField, suggestionsAllowed, learningAllowed)
+            }
+            if (ime != null) {
+                nativeCandidates?.claimStripForWord(ime)
+            }
+            spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get())
+            val execBefore = session?.executions ?: 0
+            val task = Runnable {
+                deferredToggleRunnable = null
+                if (gen != toggleGen || !enabled || !isVirtualViActive()) return@Runnable
+                val curSession = session
+                if (ime != null && activeImeRef?.get() !== ime && curSession?.ime !== ime) return@Runnable
+                if (capturedEditor != null && activeEditorInfo !== capturedEditor) return@Runnable
+                val liveConn = runCatching { imsRef?.get()?.currentInputConnection }.getOrNull()
+                if (capturedConn != null && liveConn !== capturedConn) return@Runnable
+                val userTyped = curSession != null && curSession.executions != execBefore
+                if (!userTyped) {
+                    runCatching { liveConn?.finishComposingText() }
+                    if (ime != null) {
+                        nativeCandidates?.resetHostInputContext(ime)
+                    }
                 }
-                session = createSessionFor(ime, access, mgrField, suggestionsAllowed)
+                if (curSession != null && curSession.ime === ime) {
+                    curSession.refreshBeforeFromEditor()
+                }
+                refreshStripNow(triggerHostNextWord = false)
             }
-            spacebarController?.applyLabel(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get())
-            scheduleStripRefresh()
+            deferredToggleRunnable = task
+            mainHandler?.post(task)
         } else {
-            runCatching { endSession(true) }.onFailure { failSession(it) }
-            spacebarController?.applyLabel(isVirtualVi = false, fallbackRoot = lastInputViewRef?.get())
-            if (ime != null && editor != null && InputPolicy.supportsSuggestions(editor.inputType)) {
-                nativeCandidates?.handOffToHostNextWord(ime)
+            val hadStrip = if (session != null) {
+                runCatching {
+                    endSession(finish = true, finishForSwitch = true, clearStripSync = false)
+                }.onFailure { failSession(it) }.getOrDefault(false)
+            } else {
+                nativeCandidates?.releaseOwnershipWithoutHostCall() ?: false
             }
+            spacebarController?.applyLabelFast(isVirtualVi = false, fallbackRoot = lastInputViewRef?.get())
+            val task = Runnable {
+                deferredToggleRunnable = null
+                if (gen != toggleGen || !enabled || isVirtualViActive()) return@Runnable
+                if (ime != null && activeImeRef?.get() !== ime) return@Runnable
+                if (capturedEditor != null && activeEditorInfo !== capturedEditor) return@Runnable
+                val liveConn = runCatching { imsRef?.get()?.currentInputConnection }.getOrNull()
+                if (capturedConn != null && liveConn !== capturedConn) return@Runnable
+                spacebarController?.syncDecoratorAfterEnRestore(lastInputViewRef?.get())
+                if (ime != null && capturedEditor != null && InputPolicy.supportsSuggestions(capturedEditor.inputType)) {
+                    nativeCandidates?.handOffToHostNextWord(ime)
+                } else if (hadStrip && ime != null) {
+                    nativeCandidates?.clearForce(ime)
+                }
+            }
+            deferredToggleRunnable = task
+            mainHandler?.post(task)
         }
         fastPair.recordToggleDuration(System.nanoTime() - startNs)
     }
 
-    private fun executePairAction(
-        action: PairAction,
+    private fun executePairTransaction(
+        tx: FastPairSwitcher.SwitchTransaction,
         switcher: LanguageSwitcher,
         showLoader: Boolean,
-    ): Boolean = when (action) {
-        PairAction.Passthrough -> false
-        PairAction.NoOp -> true
+        liveHostLang: String,
+    ): PairOutcome = when (val action = tx.action) {
+        PairAction.Passthrough -> PairOutcome.Passthrough
+        PairAction.NoOp -> PairOutcome.Handled
         is PairAction.InstantToggle -> {
-            performInstantPairToggle(action.toVi)
-            true
+            fastPair.commit(tx)
+            performInstantPairToggle(action.toVi, liveHostLang)
+            PairOutcome.Handled
         }
         is PairAction.SwitchHost -> {
-            if (action.option.langTag != "vi") {
-                runCatching { endSession(true) }
+            val prevState = fastPair.snapshot()
+            val wasVi = isEffectivelyVi()
+            val explicitViToEn = wasVi && action.option.langTag == "en"
+            // Never destroy/abandon the active ComposerSession BEFORE switchTo() succeeds.
+            fastPair.commit(tx)
+            val switched = try {
+                pendingExplicitViToEnSwitch = explicitViToEn
+                switcher.switchTo(action.option.entry)
+            } finally {
+                pendingExplicitViToEnSwitch = false
             }
-            if (showLoader) {
-                mainHandler?.post {
-                    runCatching {
-                        tryAttachStrip(imsRef?.get(), lastInputViewRef?.get())
-                        ensureStripBar().showLanguageLoading(delayMs = 90L)
+            if (switched) {
+                cancelDeferredToggle()
+                if (action.option.langTag != "vi" && session != null) {
+                    runCatching { endSession(finish = true, finishForSwitch = explicitViToEn) }
+                }
+                if (showLoader) {
+                    mainHandler?.post {
+                        runCatching {
+                            tryAttachStrip(imsRef?.get(), lastInputViewRef?.get())
+                            ensureStripBar().showLanguageLoading(delayMs = 90L)
+                        }
                     }
                 }
-            }
-            if (switcher.switchTo(action.option.entry)) {
                 scheduleStripRefresh()
+                PairOutcome.Handled
+            } else {
+                fastPair.restore(prevState)
+                PairOutcome.Failed
             }
-            true
         }
     }
 
@@ -340,11 +444,13 @@ class EngineHook : XposedModule() {
                 expectedWord = bound.sourceWord,
                 expectedConnection = bound.connection,
                 expectedCaret = bound.caretOffset,
+                expectedBefore = bound.beforeContext,
+                expectedAfter = bound.afterContext,
             )
         }.getOrDefault(false)
         if (ok) {
             suggestionsAccepted++
-            if (prev.isNotEmpty()) predictor?.recordPair(prev, item.text)
+            if (active.learningAllowed && prev.isNotEmpty()) predictor?.recordPair(prev, item.text)
             lastCommittedWord = item.text
             scheduleDeferredStripSync(triggerHostNextWord = appendSpace)
         } else {
@@ -353,7 +459,14 @@ class EngineHook : XposedModule() {
         }
     }
 
-    private fun handleInStripPasteTap(ime: Any?) {
+    private fun handleInStripPasteTap(ime: Any?, expectedClip: ActiveClipInfo?) {
+        val currentField = activeEditorInfo
+        val controller = autoPaste
+        // Validate paste chip against current field & live immutable clip snapshot BEFORE
+        // tearing down active composition via beforeExternalPaste().
+        if (controller == null || !controller.canTriggerPaste(expectedClip, currentField)) {
+            return
+        }
         val active = session
         if (active != null) {
             runCatching { active.beforeExternalPaste() }
@@ -364,7 +477,9 @@ class EngineHook : XposedModule() {
         if (nativeCandidates?.isOwningStrip == true) {
             nativeCandidates?.clear(ime)
         }
-        val outcome = runCatching { autoPaste?.triggerPaste(imsRef?.get()) }.getOrDefault(PasteOutcome.NONE)
+        val outcome = runCatching {
+            controller.triggerPaste(imsRef?.get(), expectedClip, currentField)
+        }.getOrDefault(PasteOutcome.NONE)
         if (outcome == PasteOutcome.FALLBACK_COMMIT) {
             clipsPasted++
             lastCommittedWord = ""
@@ -383,9 +498,10 @@ class EngineHook : XposedModule() {
     }
 
     private fun onComposerStateChanged(active: ComposerSession) {
+        cancelDeferredToggle()
         switchAccelerator?.onViKeystroke()
         if (isEffectivelyVi() && active.suggestionsAllowed &&
-            !active.isLiteralMode && !active.isMidWord && active.cursorWord().isNotEmpty()) {
+            !active.isLiteralMode && !active.isCaretMidWord && active.cursorWord().isNotEmpty()) {
             // Lightweight (<1us) synchronous ownership claim blocks off-main Delight5 callbacks
             // until the deferred candidate publish executes on the next Looper tick.
             nativeCandidates?.claimStripForWord(active.ime)
@@ -418,13 +534,17 @@ class EngineHook : XposedModule() {
         val bridge = nativeCandidates ?: return
         val prev = active.previousWord()
         val suggestions = predictor?.suggest(word, prev, 6) ?: emptyList()
+        val clip = autoPaste?.activeClipInfo(activeEditorInfo)
+        stripBar?.candidateSlotCount()
         bridge.publishWord(
             ime = active.ime,
             items = suggestions,
             sourceWord = word,
             connection = active.lastReadConnection,
             caretOffset = active.lastReadCaret,
-            activeClipLabel = autoPaste?.activeClipInfo()?.chipLabel,
+            activeClipLabel = clip?.chipLabel,
+            beforeContext = active.lastBefore(),
+            afterContext = active.lastAfter(),
         )
     }
 
@@ -436,8 +556,9 @@ class EngineHook : XposedModule() {
         val bridge = nativeCandidates ?: return
         val active = session
         if (active == null || !isEffectivelyVi() || !active.suggestionsAllowed ||
-            active.isLiteralMode || active.isMidWord) {
-            bridge.clear(active?.ime)
+            active.isLiteralMode || active.isCaretMidWord) {
+            val targetIme = active?.ime ?: activeImeRef?.get()
+            bridge.clear(targetIme)
             return
         }
         val word = active.cursorWord()
@@ -453,26 +574,38 @@ class EngineHook : XposedModule() {
             }
             if (prev.isNotEmpty()) {
                 val nextItems = predictor?.suggest("", prev, 6) ?: emptyList()
+                val clip = autoPaste?.activeClipInfo(activeEditorInfo)
+                stripBar?.candidateSlotCount()
                 bridge.publishWord(
                     ime = active.ime,
                     items = nextItems,
                     sourceWord = "",
                     connection = active.lastReadConnection,
                     caretOffset = active.lastReadCaret,
-                    activeClipLabel = autoPaste?.activeClipInfo()?.chipLabel,
+                    activeClipLabel = clip?.chipLabel,
+                    beforeContext = active.lastBefore(),
+                    afterContext = active.lastAfter(),
                 )
             } else {
                 lastCommittedWord = ""
                 bridge.clear(active.ime)
             }
         } else if (triggerHostNextWord) {
-            // Native ime_vietnamese host: hand strip back to Gboard's own Delight5 Vietnamese LM.
-            switchAccelerator?.flushPendingViDecoderReset()
-            bridge.handOffToHostNextWord(active.ime)
+            // Native ime_vietnamese host: verify VI decoder reset succeeded before Delight5 handoff.
+            val ready = switchAccelerator?.ensureViDecoderReady(lastFacilitatorRef?.get()) ?: true
+            if (ready) {
+                bridge.handOffToHostNextWord(active.ime)
+            } else {
+                bridge.clear(active.ime)
+            }
         } else if (bridge.isOwningStrip) {
             if (active.previousWord().isNotEmpty()) {
-                switchAccelerator?.flushPendingViDecoderReset()
-                bridge.handOffToHostNextWord(active.ime)
+                val ready = switchAccelerator?.ensureViDecoderReady(lastFacilitatorRef?.get()) ?: true
+                if (ready) {
+                    bridge.handOffToHostNextWord(active.ime)
+                } else {
+                    bridge.clear(active.ime)
+                }
             } else {
                 lastCommittedWord = ""
                 bridge.clear(active.ime)
@@ -482,8 +615,9 @@ class EngineHook : XposedModule() {
 
     private fun reclaimIfCaretOnWord(active: ComposerSession): Boolean {
         if (session !== active || !isEffectivelyVi() || !active.suggestionsAllowed) return false
-        if (active.isLiteralMode || active.isMidWord) return false
+        if (active.isLiteralMode || active.isCaretMidWord) return false
         active.refreshBeforeFromEditor()
+        if (active.isCaretMidWord) return false
         val word = active.cursorWord()
         if (word.isEmpty()) return false
         publishWordCandidates(active, word)
@@ -504,11 +638,19 @@ class EngineHook : XposedModule() {
             hook(updatedMethod).intercept { chain ->
                 if (!bridge.isInsideBridgeCall) {
                     val active = session
+                    if (isVirtualViActive()) {
+                        val liveIme = active?.ime ?: activeImeRef?.get()
+                        if (liveIme == null || chain.thisObject === bridge.editorOf(liveIme)) {
+                            // Never allow stock EN LatinIme to push candidates in Virtual VI,
+                            // even when session == null (URL/Email/Password) or !suggestionsAllowed.
+                            return@intercept null
+                        }
+                    }
                     if (active != null && isEffectivelyVi() && active.suggestionsAllowed &&
                         chain.thisObject === bridge.editorOf(active.ime)) {
-                        if (isVirtualViActive() || bridge.isOwningStrip || switchAccelerator?.isViDecoderResetPending == true) {
+                        if (bridge.isOwningStrip || switchAccelerator?.isViDecoderResetPending == true) {
                             // Prevent stock Gboard from pushing English or Backspace candidates
-                            // while Virtual VI is active, GboardW owns the word, or VI reset is deferred.
+                            // while GboardW owns the word or VI reset is deferred.
                             return@intercept null
                         }
                         val hasCandidates = chain.args.getOrNull(0) == true
@@ -532,15 +674,21 @@ class EngineHook : XposedModule() {
             hook(appendMethod).intercept { chain ->
                 if (!bridge.isInsideBridgeCall) {
                     val active = session
+                    if (isVirtualViActive()) {
+                        val liveIme = active?.ime ?: activeImeRef?.get()
+                        if (liveIme == null || chain.thisObject === bridge.editorOf(liveIme)) {
+                            return@intercept null
+                        }
+                    }
                     if (active != null && isEffectivelyVi() && active.suggestionsAllowed &&
                         chain.thisObject === bridge.editorOf(active.ime)) {
-                        if (isVirtualViActive() || bridge.isOwningStrip || switchAccelerator?.isViDecoderResetPending == true) {
+                        if (bridge.isOwningStrip || switchAccelerator?.isViDecoderResetPending == true) {
                             return@intercept null
                         }
                         if ((SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
                             if (Looper.myLooper() == Looper.getMainLooper()) {
                                 val word = active.cursorWord()
-                                if (word.isNotEmpty() && !active.isLiteralMode && !active.isMidWord) {
+                                if (word.isNotEmpty() && !active.isLiteralMode && !active.isCaretMidWord) {
                                     publishWordCandidates(active, word)
                                     return@intercept null
                                 }
@@ -549,12 +697,13 @@ class EngineHook : XposedModule() {
                             }
                         }
                     }
-                    val clip = autoPaste?.activeClipInfo()
+                    // Off-main-safe cached clip & slot count (never walks Android Views off main thread).
+                    val clip = autoPaste?.cachedClipInfo()
                     val list = chain.args.getOrNull(0) as? List<*>
                     if (clip != null && list != null && list.isNotEmpty()) {
                         val highlighted = chain.args.getOrNull(1)
                         val hasMore = chain.args.getOrNull(2) == true
-                        val slots = stripBar?.candidateSlotCount() ?: NativeCandidateBridge.DEFAULT_VISIBLE_SLOTS
+                        val slots = stripBar?.cachedSlotCount() ?: NativeCandidateBridge.DEFAULT_VISIBLE_SLOTS
                         val augmented = runCatching {
                             bridge.injectPasteCandidate(list, highlighted, clip, slots)
                         }.getOrNull()
@@ -567,15 +716,6 @@ class EngineHook : XposedModule() {
             }
             editorCandidatesHooked = true
         }
-    }
-
-    private fun prewarmNativeIndex() {
-        Thread({
-            runCatching { com.ez.gboardw.engine.NativeEngine.suggest("a", 1) }
-        }, "GboardWIndexWarm").apply {
-            isDaemon = true
-            priority = Thread.MIN_PRIORITY
-        }.start()
     }
 
     private fun resolveBaseSha(): String {
@@ -594,22 +734,24 @@ class EngineHook : XposedModule() {
         val dir = File(context.noBackupFilesDir, "gboardw-engine").apply { mkdirs() }
         directory = dir
         predictor = VietnamesePredictor(File(dir, "user_bigrams.tsv"))
-        // Fcitx5-style clipboard history default: enable when untouched and clear any stale 5-item floor.
-        runCatching {
-            val deCtx = context.createDeviceProtectedStorageContext()
-            val prefs = deCtx.getSharedPreferences("${context.packageName}_preferences", Context.MODE_PRIVATE)
-            val editor = prefs.edit()
-            var changed = false
-            if (!prefs.contains("clipboard_opt_in")) {
-                editor.putBoolean("clipboard_opt_in", true)
-                editor.putBoolean("clipboard_opt_in_dialog_shown", true)
-                changed = true
+        // Defer clipboard_opt_in SharedPreferences I/O off the synchronous attach() critical path.
+        predictor?.submitBackground {
+            runCatching {
+                val deCtx = context.createDeviceProtectedStorageContext()
+                val prefs = deCtx.getSharedPreferences("${context.packageName}_preferences", Context.MODE_PRIVATE)
+                val editor = prefs.edit()
+                var changed = false
+                if (!prefs.contains("clipboard_opt_in")) {
+                    editor.putBoolean("clipboard_opt_in", true)
+                    editor.putBoolean("clipboard_opt_in_dialog_shown", true)
+                    changed = true
+                }
+                if (prefs.getLong("clipboard_unpinned_item_threshold_time", 0L) != 0L) {
+                    editor.putLong("clipboard_unpinned_item_threshold_time", 0L)
+                    changed = true
+                }
+                if (changed) editor.apply()
             }
-            if (prefs.getLong("clipboard_unpinned_item_threshold_time", 0L) != 0L) {
-                editor.putLong("clipboard_unpinned_item_threshold_time", 0L)
-                changed = true
-            }
-            if (changed) editor.apply()
         }
         val config = Properties().apply {
             val file = File(dir, "config.properties")
@@ -625,6 +767,7 @@ class EngineHook : XposedModule() {
                     if (enable && (id.isEmpty() || id.length > 200 || id != lastIme || lastLanguage != "vi")) {
                         resultCode = 1; resultData = "Activate the intended Vietnamese Telex layout first"; return
                     }
+                    cancelDeferredToggle()
                     runCatching { endSession(true) }.onFailure { failSession(it) }
                     enabled = enable; configuredIme = id
                     if (!enable) {
@@ -725,7 +868,6 @@ class EngineHook : XposedModule() {
                     resolution = "native_unavailable:" + error.javaClass.simpleName
                     return
                 }
-                prewarmNativeIndex()
                 install(access, synchronous = true)
                 attachInstallMs = (System.nanoTime() - attachStartNs) / 1_000_000L
                 return
@@ -747,7 +889,6 @@ class EngineHook : XposedModule() {
                         resolution = "native_unavailable:" + error.javaClass.simpleName
                         return@Thread
                     }
-                    prewarmNativeIndex()
                     mainHandler?.post {
                         install(access, synchronous = false)
                         attachInstallMs = (System.nanoTime() - attachStartNs) / 1_000_000L
@@ -783,23 +924,24 @@ class EngineHook : XposedModule() {
                         lastLanguage = lang
                         lastIme = imeId
                         pendingSwitchLocale = null
+                        cancelDeferredToggle()
                         lastCommittedWord = ""
-                        fastPair.onHostActivated(lang)
+                        autoPaste?.activeClipInfo(editor)
+                        fastPair.onHostActivated(lang, languageSwitcher?.currentEntry())
                         if (lang != "vi") {
                             switchAccelerator?.cancelPendingViDecoderReset()
                         }
                         mainHandler?.post {
                             stripBar?.clearLanguageLoading()
                             if (isVirtualViActive()) {
-                                spacebarController?.applyLabel(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get())
+                                spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get())
                             }
                         }
+                        nativeCandidates?.let { ensureEditorCandidateHooks(ime, it) }
                         val suggestionsAllowed = InputPolicy.supportsSuggestions(editor.inputType)
-                        if (suggestionsAllowed) {
-                            nativeCandidates?.let { ensureEditorCandidateHooks(ime, it) }
-                        }
+                        val learningAllowed = InputPolicy.supportsLearning(editor.inputType, editor.imeOptions)
                         if (isEffectivelyVi() && InputPolicy.supportsField(editor.inputType)) {
-                            session = createSessionFor(ime, access, managerField, suggestionsAllowed)
+                            session = createSessionFor(ime, access, managerField, suggestionsAllowed, learningAllowed)
                         }
                         scheduleStripRefresh()
                     }.onFailure { failSession(it) }
@@ -809,10 +951,15 @@ class EngineHook : XposedModule() {
             hooks += hook(access.method("deactivate")).intercept { chain ->
                 val current = session
                 if (current != null && current.ime === chain.thisObject) {
-                    runCatching { endSession(true) }.onFailure { failSession(it) }
+                    runCatching {
+                        endSession(finish = true, finishForSwitch = pendingExplicitViToEnSwitch)
+                    }.onFailure { failSession(it) }
                 }
                 if (activeImeRef?.get() === chain.thisObject) {
+                    cancelDeferredToggle()
+                    autoPaste?.clearCachedClip()
                     activeImeRef = null
+                    activeEditorInfo = null
                 }
                 chain.proceed()
             }
@@ -821,10 +968,15 @@ class EngineHook : XposedModule() {
                 val current = session
                 val ime = chain.thisObject
                 val event = chain.args.getOrNull(0)
+                val isBsPress = event != null && current != null && current.ime === ime &&
+                    runCatching { current.isBackspacePress(event) }.getOrDefault(false)
                 if (current != null && current.ime === ime) {
                     runCatching {
                         if (event != null) {
-                            if (current.isBackspacePress(event)) {
+                            if (current.isPress(event)) {
+                                cancelDeferredToggle()
+                            }
+                            if (isBsPress) {
                                 lastHostCandidateTapMs = 0L
                                 if (current.suggestionsAllowed && current.currentWord.isEmpty()) {
                                     // Pre-claim ownership before stock Backspace executes so off-main
@@ -840,10 +992,19 @@ class EngineHook : XposedModule() {
                     switchAccelerator?.isViDecoderResetPending == true &&
                     event != null && !runCatching { current.isPress(event) }.getOrDefault(true)) {
                     // Non-press event (e.g., glide swipe) delegated to stock LatinIme: flush VI decoder first.
-                    runCatching { switchAccelerator?.flushPendingViDecoderReset() }
+                    runCatching { switchAccelerator?.flushPendingViDecoderReset(lastFacilitatorRef?.get()) }
                 }
                 val result = if (handled) true else chain.proceed()
                 val after = session
+                val consumedByComposer = handled ||
+                    (current != null && runCatching { current.wasEventConsumed(event) }.getOrDefault(false))
+                if (!consumedByComposer && isBsPress && isVirtualViActive()) {
+                    // Stock LatinIme(en) actually handled Backspace (e.g. deleting a trailing space).
+                    // End any EN composing span Delight5 reopened so the next Space/punctuation
+                    // can NEVER trigger English auto-correction in Virtual VI.
+                    runCatching { imsRef?.get()?.currentInputConnection?.finishComposingText() }
+                    ime?.let { nativeCandidates?.resetHostInputContext(it) }
+                }
                 if (after != null && after.ime === ime && after.suggestionsAllowed) {
                     if (event != null && runCatching { after.isBackspacePress(event) }.getOrDefault(false) &&
                         after.currentWord.isEmpty()) {
@@ -947,24 +1108,37 @@ class EngineHook : XposedModule() {
                 if (setCurrent != null) {
                     hooks += hook(setCurrent).intercept { chain ->
                         val target = chain.args.getOrNull(0)
-                        if (target != null) {
-                            val targetLocale = languageSwitcher?.localeOf(target)
+                        val prevLangBeforeSwitch = lastLanguage
+                        prevSwitchLocale = if (prevLangBeforeSwitch.isNotEmpty()) {
+                            Locale.forLanguageTag(prevLangBeforeSwitch)
+                        } else null
+                        val targetLocale = target?.let { languageSwitcher?.localeOf(it) }
+                        if (targetLocale != null) {
                             pendingSwitchLocale = targetLocale
-                            if (targetLocale != null) {
-                                val targetLang = targetLocale.language.lowercase(Locale.ROOT)
-                                if (targetLang != "vi") {
-                                    switchAccelerator?.cancelPendingViDecoderReset()
-                                }
-                                // Non-Latin IMEs (JA, KO, ZH) do not fire LatinIme.activate(), so
-                                // track their host language here for popup highlighting and Globe return.
-                                if (targetLang.isNotEmpty() && targetLang != "en" && targetLang != "vi") {
-                                    lastLanguage = targetLang
-                                    lastIme = ""
-                                    fastPair.onHostActivated(targetLang)
-                                }
+                            val targetLang = targetLocale.language.lowercase(Locale.ROOT)
+                            if (targetLang != "vi") {
+                                switchAccelerator?.cancelPendingViDecoderReset()
                             }
                         }
-                        chain.proceed()
+                        val result = try {
+                            chain.proceed()
+                        } finally {
+                            prevSwitchLocale = null
+                        }
+                        if (targetLocale != null) {
+                            val targetLang = targetLocale.language.lowercase(Locale.ROOT)
+                            // Non-Latin IMEs (JA, KO, ZH, AR, ...) do not fire LatinIme.activate():
+                            // update tracking AFTER chain.proceed() so softKeyboardViewClear compares
+                            // the true previous locale vs next locale (preserving the LTR <-> RTL guard).
+                            if (targetLang.isNotEmpty() && targetLang != "en" && targetLang != "vi") {
+                                lastLanguage = targetLang
+                                lastIme = ""
+                                pendingSwitchLocale = null
+                                fastPair.onHostActivated(targetLang, target)
+                                mainHandler?.post { stripBar?.clearLanguageLoading() }
+                            }
+                        }
+                        result
                     }
                 }
             }
@@ -976,8 +1150,8 @@ class EngineHook : XposedModule() {
                         val manager = chain.thisObject
                         val clearHolders = (chain.args.getOrNull(0) as? Boolean) ?: true
                         if (manager != null) {
-                            val prevLang = lastLanguage
-                            val prevLocale = if (prevLang.isNotEmpty()) Locale.forLanguageTag(prevLang) else null
+                            val prevLocale = prevSwitchLocale
+                                ?: lastLanguage.takeIf { it.isNotEmpty() }?.let { Locale.forLanguageTag(it) }
                             val nextLocale = pendingSwitchLocale ?: languageSwitcher?.currentLocale()
                             accel.preserveViewPool(clearHolders, prevLocale, nextLocale, manager) {
                                 chain.proceed()
@@ -995,6 +1169,9 @@ class EngineHook : XposedModule() {
                 if (method != null && accel != null) {
                     hooks += hook(method).intercept { chain ->
                         val facilitator = chain.thisObject
+                        if (facilitator != null) {
+                            lastFacilitatorRef = WeakReference(facilitator)
+                        }
                         val locales = chain.args.getOrNull(0) as? List<*>
                         val experimentParams = chain.args.getOrNull(1)
                         if (facilitator != null && accel.maybeDeferViDecoderReset(
@@ -1022,21 +1199,19 @@ class EngineHook : XposedModule() {
                     val switchNext = switcher.switchToNextMethod
                     if (switchNext != null) {
                         hooks += hook(switchNext).intercept { chain ->
-                            val liveHostLang = if (lastLanguage == "en" && activeImeRef?.get() == null) {
-                                ""
-                            } else {
-                                lastLanguage
-                            }
+                            val liveHostLang = liveHostLanguage(switcher)
+                            val currentEntry = switcher.currentEntry()
                             val activeLang = fastPair.effectiveLanguage(liveHostLang)
                             val options = switcher.listOptions(
                                 fallbackActiveLang = activeLang,
                                 activeLangOverride = activeLang,
                             )
-                            val action = fastPair.onGlobeShortTap(enabled, liveHostLang, options)
-                            if (executePairAction(action, switcher, showLoader = false)) {
-                                return@intercept true
+                            val tx = fastPair.planGlobeShortTap(enabled, liveHostLang, options, currentEntry)
+                            when (executePairTransaction(tx, switcher, showLoader = false, liveHostLang = liveHostLang)) {
+                                PairOutcome.Handled -> return@intercept true
+                                PairOutcome.Failed -> return@intercept false
+                                PairOutcome.Passthrough -> chain.proceed()
                             }
-                            chain.proceed()
                         }
                         fastPairHooked = true
                     }
@@ -1068,7 +1243,7 @@ class EngineHook : XposedModule() {
                             runCatching {
                                 controller.onDecoratorUpdated(
                                     decorator = decorator,
-                                    isVirtualVi = isVirtualViActive(),
+                                    isVirtualVi = isVirtualViOrPending(),
                                     hostLang = lastLanguage,
                                 )
                             }
@@ -1094,6 +1269,7 @@ class EngineHook : XposedModule() {
                             } else {
                                 chain.proceed()
                             }
+                            pasteController.activeClipInfo(activeEditorInfo)
                             if (session != null && nativeCandidates?.isOwningStrip == true) {
                                 scheduleStripRefresh()
                             }
@@ -1110,7 +1286,11 @@ class EngineHook : XposedModule() {
                         if (code != null && NativeAutoPastePolicy.shouldSuppressDismiss(code)) {
                             return@intercept null
                         }
-                        chain.proceed()
+                        val res = chain.proceed()
+                        autoPaste?.clearCachedClip()
+                        nativeCandidates?.clearPasteCandidates()
+                        scheduleStripRefresh()
+                        res
                     }
                     // Rewire native image (3-arg) & text (4-arg) paste chip clicks so active VN preedit
                     // finishes cleanly first and normal suggestions resume after paste (Fcitx5-style).
@@ -1167,30 +1347,51 @@ class EngineHook : XposedModule() {
                         val ime = chain.thisObject
                         if (active != null && active.ime === ime && active.suggestionsAllowed) {
                             val maxCount = (chain.args.getOrNull(0) as? Int) ?: 6
-                            val activeClip = autoPaste?.activeClipInfo()
-                            val slots = stripBar?.candidateSlotCount() ?: NativeCandidateBridge.DEFAULT_VISIBLE_SLOTS
+                            val activeClip = if (Looper.myLooper() == Looper.getMainLooper()) {
+                                autoPaste?.activeClipInfo(activeEditorInfo)
+                            } else {
+                                autoPaste?.cachedClipInfo()
+                            }
+                            val slots = if (Looper.myLooper() == Looper.getMainLooper()) {
+                                stripBar?.candidateSlotCount() ?: NativeCandidateBridge.DEFAULT_VISIBLE_SLOTS
+                            } else {
+                                stripBar?.cachedSlotCount() ?: NativeCandidateBridge.DEFAULT_VISIBLE_SLOTS
+                            }
                             if (runCatching {
                                     bridge.handleRequestCandidates(ime, maxCount, activeClip, slots)
                                 }.getOrDefault(false)) {
                                 return@intercept null
                             }
                         }
+                        if (isVirtualViActive()) {
+                            // Never allow Delight5 EN to answer requestCandidates in Virtual VI.
+                            return@intercept null
+                        }
                         chain.proceed()
                     }
                     bridge.selectCandidateMethods.forEach { selectMethod ->
                         hooks += hook(selectMethod).intercept { chain ->
-                            val pasteClip = bridge.lookupPasteSelection(chain.args.getOrNull(0))
+                            val tapped = chain.args.getOrNull(0)
+                            val pasteClip = bridge.lookupPasteSelection(tapped)
                             if (pasteClip != null) {
                                 if (chain.args.getOrNull(1) == true) {
-                                    handleInStripPasteTap(chain.thisObject)
+                                    handleInStripPasteTap(chain.thisObject, pasteClip)
                                 }
+                                return@intercept null
+                            }
+                            if (bridge.isSyntheticPasteCandidate(tapped)) {
+                                // Fallback chip barrier: never commit a stale synthetic paste chip's text.
                                 return@intercept null
                             }
                             val active = session
                             if (active != null && active.ime === chain.thisObject && active.suggestionsAllowed) {
-                                val bound = bridge.lookupSelection(chain.args.getOrNull(0))
+                                val bound = bridge.lookupSelection(tapped)
                                 if (bound == null) {
-                                    // User tapped a stock Gboard candidate (e.g., Delight5 next-word prediction).
+                                    if (isVirtualViActive()) {
+                                        // Never commit unknown stock EN candidates in Virtual VI.
+                                        return@intercept null
+                                    }
+                                    // Native VI host: user tapped a stock Gboard candidate (Delight5 next-word).
                                     if (chain.args.getOrNull(1) == true) {
                                         lastHostCandidateTapMs = SystemClock.uptimeMillis()
                                     }
@@ -1199,6 +1400,9 @@ class EngineHook : XposedModule() {
                                 if (chain.args.getOrNull(1) == true) {
                                     runCatching { handleSuggestionTap(bound) }
                                 }
+                                return@intercept null
+                            }
+                            if (isVirtualViActive()) {
                                 return@intercept null
                             }
                             chain.proceed()
@@ -1215,9 +1419,13 @@ class EngineHook : XposedModule() {
         }
     }
 
-    private fun endSession(finish: Boolean) {
+    private fun endSession(
+        finish: Boolean,
+        finishForSwitch: Boolean = false,
+        clearStripSync: Boolean = true,
+    ): Boolean {
         cancelDeferredStripSync()
-        val current = session ?: return
+        val current = session ?: return false
         session = null
         totalExecutions += current.executions
         totalReads += current.reads
@@ -1230,14 +1438,24 @@ class EngineHook : XposedModule() {
         totalReadNanos += current.readNanos
         totalDispatchNanos += current.dispatchNanos
         if (current.maxDispatchNanos > maxDispatchNanos) maxDispatchNanos = current.maxDispatchNanos
-        try { if (finish) current.finish() }
-        finally {
+        var hadStrip = false
+        try {
+            if (finishForSwitch) current.finishForLanguageSwitch()
+            else if (finish) current.finish()
+        } finally {
             current.abandon()
             lastCommittedWord = ""
-            nativeCandidates?.clear(current.ime)
+            if (clearStripSync) {
+                nativeCandidates?.clear(current.ime)
+            } else {
+                hadStrip = nativeCandidates?.releaseOwnershipWithoutHostCall() ?: false
+            }
             predictor?.flushAsync()
-            scheduleStripRefresh()
+            if (clearStripSync) {
+                scheduleStripRefresh()
+            }
         }
+        return hadStrip
     }
 
     private fun failSession(error: Throwable) {

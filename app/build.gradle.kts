@@ -48,8 +48,8 @@ android {
         applicationId = "com.ez.gboardw"
         minSdk = 31
         targetSdk = 36
-        versionCode = 24
-        versionName = "0.9.0"
+        versionCode = 25
+        versionName = "0.9.1"
         buildConfigField("String", "BUILD_ID", "\"$buildId\"")
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
@@ -81,12 +81,40 @@ android {
     }
 }
 
-val buildVikeyNative by tasks.registering(Exec::class) {
+val vnTablesGenDir = layout.buildDirectory.dir("generated/vn-tables")
+val generateVnTables by tasks.registering {
     dependsOn(verifyVikeyUpstream)
+    inputs.dir(upstreamDir)
+    inputs.file(file("src/main/cpp/gen_vn_tables.cpp"))
+    inputs.file(file("src/main/cpp/engine-sources.txt"))
+    outputs.file(vnTablesGenDir.map { it.file("vn_tables_gen.h") })
+    doLast {
+        val genDir = vnTablesGenDir.get().asFile.apply { mkdirs() }
+        val engine = File(upstreamDir, "Engine")
+        val sources = file("src/main/cpp/engine-sources.txt").readLines().map { File(engine, it) }
+        val genBin = File(genDir, "gen_vn_tables")
+        val genHeader = File(genDir, "vn_tables_gen.h")
+        project.exec {
+            commandLine(
+                listOf("g++", "-std=c++17", "-O2", "-I$engine", "-I${File(engine, "platforms")}",
+                    file("src/main/cpp/gen_vn_tables.cpp")) + sources + listOf("-o", genBin)
+            )
+        }
+        project.exec {
+            commandLine(genBin, genHeader)
+        }
+    }
+}
+
+val buildVikeyNative by tasks.registering(Exec::class) {
+    dependsOn(verifyVikeyUpstream, generateVnTables)
     inputs.dir(file("src/main/cpp"))
+    inputs.file(vnTablesGenDir.map { it.file("vn_tables_gen.h") })
     outputs.dir(nativeOutput)
     commandLine("bash", file("src/main/cpp/build.sh"),
-        File(android.sdkDirectory, "ndk/${android.ndkVersion}"), nativeOutput.get().asFile)
+        File(android.sdkDirectory, "ndk/${android.ndkVersion}"),
+        nativeOutput.get().asFile,
+        vnTablesGenDir.get().asFile)
 }
 tasks.named("preBuild").configure { dependsOn(buildVikeyNative) }
 tasks.matching { it.name == "validateSigningRelease" }.configureEach {
@@ -95,23 +123,26 @@ tasks.matching { it.name == "validateSigningRelease" }.configureEach {
 
 val hostNativeOutput = layout.buildDirectory.dir("host-native")
 val buildHostNative by tasks.registering {
-    dependsOn(verifyVikeyUpstream)
+    dependsOn(verifyVikeyUpstream, generateVnTables)
     inputs.dir(file("src/main/cpp"))
+    inputs.file(vnTablesGenDir.map { it.file("vn_tables_gen.h") })
     inputs.file(file("src/test/cpp/driver.cpp"))
     outputs.files(hostNativeOutput.map { it.file("libvikey.so") }, hostNativeOutput.map { it.file("driver") })
     doLast {
         val output = hostNativeOutput.get().asFile.apply { mkdirs() }
+        val genDir = vnTablesGenDir.get().asFile
         val engine = File(upstreamDir, "Engine")
         val sources = file("src/main/cpp/engine-sources.txt").readLines().map { File(engine, it) }
         val common = listOf("g++", "-std=c++17", "-O2", "-I$engine", "-I${File(engine, "platforms")}")
         val java = File(System.getProperty("java.home"))
         project.exec {
-            commandLine(common + listOf("-fPIC", "-shared", "-I${File(java, "include")}",
+            commandLine(common + listOf("-I$genDir", "-fPIC", "-shared", "-I${File(java, "include")}",
                 "-I${File(java, "include/linux")}", file("src/main/cpp/engine_jni.cpp")) + sources +
                 listOf("-o", File(output, "libvikey.so")))
         }
         project.exec {
-            commandLine(common + listOf(file("src/test/cpp/driver.cpp")) + sources + listOf("-o", File(output, "driver")))
+            commandLine(common + listOf(file("src/test/cpp/driver.cpp"), File(engine, "Engine.cpp")) + sources +
+                listOf("-o", File(output, "driver")))
         }
     }
 }

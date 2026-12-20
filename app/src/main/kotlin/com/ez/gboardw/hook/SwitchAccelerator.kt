@@ -137,6 +137,12 @@ internal class SwitchAccelerator(
         onAfterReset: () -> Unit = {},
     ): Boolean {
         if (inDeferredDecoderReset) return false
+        val existingPending = pendingDecoderReset
+        if (existingPending != null && existingPending.facilitator != null &&
+            facilitator != null && existingPending.facilitator !== facilitator) {
+            // Prior facilitator is being replaced: always restore its locales before doing anything else.
+            cancelPendingViDecoderReset()
+        }
         if (!isSingleViLocale(locales)) {
             // Switching away from VI: cancel any deferred VI reset so EN/other LM stays untouched.
             cancelPendingViDecoderReset()
@@ -149,11 +155,15 @@ internal class SwitchAccelerator(
         // Keep Delight5Facilitator's active locales field in sync with [vi] while the heavy
         // native decoder reset is deferred so LatinIme sends UPDATE_CURRENT_IME_LOCALES(-10065)
         // with [vi] and updates the spacebar label to "Tiếng Việt" immediately.
+        val retainedPending = pendingDecoderReset
         val localesField = if (facilitator != null && locales != null) {
             findFacilitatorLocalesField(facilitator, locales)
         } else null
-        val previousLocales = pendingDecoderReset?.previousLocales
-            ?: localesField?.let { runCatching { it.get(facilitator) }.getOrNull() }
+        val previousLocales = if (retainedPending != null && retainedPending.facilitator === facilitator) {
+            retainedPending.previousLocales
+        } else {
+            localesField?.let { runCatching { it.get(facilitator) }.getOrNull() }
+        }
         if (localesField != null && facilitator != null && locales != null) {
             runCatching { localesField.set(facilitator, locales) }
         }
@@ -172,6 +182,16 @@ internal class SwitchAccelerator(
         return true
     }
 
+    /**
+     * Verifies the VI decoder is loaded and ready for Delight5 handoff:
+     * returns true immediately if no reset is pending; otherwise flushes and verifies both
+     * facilitator identity and original reset success before permitting handoff.
+     */
+    fun ensureViDecoderReady(expectedFacilitator: Any? = null): Boolean {
+        if (pendingDecoderReset == null) return true
+        return flushPendingViDecoderReset(expectedFacilitator)
+    }
+
     fun onViKeystroke() {
         val pending = pendingDecoderReset ?: return
         if (!scheduler.isMainThread()) return
@@ -182,18 +202,30 @@ internal class SwitchAccelerator(
         scheduleDecoderFlush(minOf(DECODER_DEFER_KEYSTROKE_PUSH_MS, remaining), pending.gen)
     }
 
-    fun flushPendingViDecoderReset(): Boolean {
+    fun flushPendingViDecoderReset(expectedFacilitator: Any? = null): Boolean {
         val pending = pendingDecoderReset ?: return false
         pendingDecoderReset = null
         pendingDecoderTask?.let { scheduler.removeCallbacks(it) }
         pendingDecoderTask = null
+        // Always restore the actual loaded decoder locales BEFORE calling original resetDecoder([vi])
+        // so Delight5Facilitator's list.equals(this.s) fast path never skips loading the VI decoder.
+        restoreFacilitatorLocales(pending)
+        if (expectedFacilitator != null && pending.facilitator !== expectedFacilitator) {
+            return false
+        }
+        var succeeded = false
         inDeferredDecoderReset = true
         try {
-            pending.invokeOriginal()
-            viDecoderFlushes++
+            succeeded = runCatching { pending.invokeOriginal() }.getOrDefault(false)
         } finally {
             inDeferredDecoderReset = false
         }
+        if (!succeeded) {
+            // Ensure facilitator locales reflect actual loaded state rather than unapplied [vi].
+            restoreFacilitatorLocales(pending)
+            return false
+        }
+        viDecoderFlushes++
         pending.onAfterReset()
         return true
     }
@@ -205,11 +237,17 @@ internal class SwitchAccelerator(
         pendingDecoderTask = null
         // Restore the actual loaded decoder locales (e.g., [en_US]) so switching right back
         // to English hits Delight5Facilitator's list.equals(this.s) fast path with zero reset.
-        if (pending.localesField != null && pending.facilitator != null && pending.previousLocales != null) {
-            runCatching { pending.localesField.set(pending.facilitator, pending.previousLocales) }
-        }
+        restoreFacilitatorLocales(pending)
         viDecoderCancels++
         return true
+    }
+
+    private fun restoreFacilitatorLocales(pending: PendingDecoderReset) {
+        val field = pending.localesField ?: return
+        val fac = pending.facilitator ?: return
+        val prev = pending.previousLocales ?: return
+        if (!field.declaringClass.isInstance(fac)) return
+        runCatching { field.set(fac, prev) }
     }
 
     private fun scheduleDecoderFlush(delayMs: Long, gen: Long) {

@@ -23,7 +23,7 @@ class BridgeBackend {
     var onFinish: (() -> Unit)? = null
     fun finish() { finishes++; onFinish?.invoke() }
     fun read(before: Int, after: Int, flags: Int): BridgeSnapshot {
-        check(before==544 && after==32 && flags==0)
+        check(before in GuardedHost.MIN_BEFORE_LENGTH..GuardedHost.BEFORE_LENGTH && after == GuardedHost.CONTEXT_LENGTH && flags == 0)
         reads++
         return snapshot
     }

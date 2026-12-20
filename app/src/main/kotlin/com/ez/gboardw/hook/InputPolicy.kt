@@ -7,6 +7,8 @@ internal object InputPolicy {
     private const val CAPS_LOCK_META_MASK = 1048576
     // InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS = 0x80000
     private const val FLAG_NO_SUGGESTIONS = 0x80000
+    // EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING = 0x1000000
+    private const val FLAG_NO_PERSONALIZED_LEARNING = 0x1000000
 
     fun isNonInsertingControl(code: Int): Boolean = code == 59 || code == 60 || code == 115
 
@@ -21,6 +23,10 @@ internal object InputPolicy {
     /** True when the field allows both Telex composition and candidate/next-word suggestions. */
     fun supportsSuggestions(inputType: Int): Boolean =
         supportsField(inputType) && (inputType and FLAG_NO_SUGGESTIONS) == 0
+
+    /** True when the field allows on-device personalized bigram learning. */
+    fun supportsLearning(inputType: Int, imeOptions: Int = 0): Boolean =
+        supportsSuggestions(inputType) && (imeOptions and FLAG_NO_PERSONALIZED_LEARNING) == 0
 
     fun key(physical: Boolean, modifiers: Int, actions: List<Pair<Int, Any?>>): Char? {
         if (actions.size != 1) return null

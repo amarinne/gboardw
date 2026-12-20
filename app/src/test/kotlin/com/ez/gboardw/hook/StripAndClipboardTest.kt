@@ -63,6 +63,7 @@ class StripAndClipboardTest {
         repeat(3) { predictor.recordPair("gboardw", "mượt") }
         predictor.flush()
         val reloaded = VietnamesePredictor(file)
+        reloaded.awaitLoaded()
         val learned = reloaded.suggest("", "gboardw", 4)
         assertEquals(listOf("mượt"), learned.map { it.text })
     }
@@ -158,10 +159,9 @@ class StripAndClipboardTest {
         assertEquals("viết ", editor.text)
         assertEquals("", composer.activeWord())
 
-        // Backspacing a trailing space after an undone next-word hands space-delete to stock,
-        // and the next backspace adopts the word touching the caret for immediate candidate output.
-        assertFalse(composer.type('\b'))
-        editor.replace(1, "") // stock deletes trailing space -> "viết"
+        // Backspacing a trailing space after an undone next-word deletes the space cleanly
+        // inside the retained boundary, and the next backspace deletes into "viế".
+        assertTrue(composer.type('\b'))
         assertEquals("viết", editor.text)
         assertTrue(composer.type('\b'))
         assertEquals("viế", editor.text)

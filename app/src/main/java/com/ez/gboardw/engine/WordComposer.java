@@ -21,6 +21,11 @@ public final class WordComposer {
         boolean contextMatches(String owned);
         /** Verifies that the editor connection and collapsed caret still match a published candidate. */
         default boolean matchesCaret(Object expectedConnection, int expectedCaret) { return true; }
+        /** Verifies that surrounding before/after context at a boundary has not changed since publishing. */
+        default boolean matchesBoundaryContext(Object expectedConnection, int expectedCaret,
+                                               String expectedBefore, String expectedAfter) {
+            return matchesCaret(expectedConnection, expectedCaret);
+        }
         boolean atWordBoundary();
         default void beginEvent() {}
         default void endEvent() {}
@@ -57,7 +62,7 @@ public final class WordComposer {
     }
     /** Replaces the active word with a user-tapped suggestion (never called automatically on Space). */
     public boolean acceptSuggestion(String replacement, boolean appendSpace) {
-        return acceptSuggestion(null, null, -1, replacement, appendSpace);
+        return acceptSuggestion(null, null, -1, null, null, replacement, appendSpace);
     }
 
     /**
@@ -66,11 +71,53 @@ public final class WordComposer {
      */
     public boolean acceptSuggestion(String expectedWord, Object expectedConnection, int expectedCaret,
                                     String replacement, boolean appendSpace) {
+        return acceptSuggestion(expectedWord, expectedConnection, expectedCaret, null, null, replacement, appendSpace);
+    }
+
+    /**
+     * Replaces the active word or inserts a next-word prediction after verifying a fresh match
+     * against expected source word, editor connection, caret offset, and surrounding boundary text.
+     */
+    public boolean acceptSuggestion(String expectedWord, Object expectedConnection, int expectedCaret,
+                                    String expectedBefore, String expectedAfter,
+                                    String replacement, boolean appendSpace) {
         if (!isCurrent() || replacement == null || replacement.isEmpty()) return false;
         host.beginEvent();
         try {
+            boolean nextWordTap = expectedWord != null && expectedWord.isEmpty();
+            if (nextWordTap) {
+                // Verify boundary + full captured left/right context FIRST (before any other host read
+                // overwrites GuardedHost's captured lastBefore/lastAfter for the 5-arg overload).
+                if (!host.matchesBoundaryContext(expectedConnection, expectedCaret, expectedBefore, expectedAfter)) {
+                    return false;
+                }
+                if (host.splitGrapheme() || !midSuffix.isEmpty() || !host.atWordBoundary()) {
+                    return false;
+                }
+                String owned = ownedText();
+                if (!owned.isEmpty()) {
+                    if (!host.contextMatches(owned)) {
+                        clear();
+                        return false;
+                    }
+                    if (trailingWordStart(owned) < owned.length()) {
+                        return false;
+                    }
+                }
+                // Next-word insertion NEVER adopts an existing word; always appends at verified boundary.
+                String nextCommitted = appendSpace ? owned + replacement + " " : owned + replacement;
+                Result r = apply(nextCommitted, "");
+                if (r != Result.APPLIED) return false;
+                imported = false;
+                NativeEngine.reset(owner);
+                if (committed.length() > SLIDE_THRESHOLD) trimBoundaryHistory();
+                return true;
+            }
             if (expectedConnection != null && expectedCaret >= 0
                     && !host.matchesCaret(expectedConnection, expectedCaret)) {
+                return false;
+            }
+            if (host.splitGrapheme()) {
                 return false;
             }
             String owned = ownedText();
@@ -231,6 +278,9 @@ public final class WordComposer {
             literalMode = false;
             literalContinued = false;
         }
+        // A caret inside a grapheme (combining mark, surrogate pair, ZWJ emoji, flag, VS) is
+        // unsupported: check BEFORE literal-token handling, digit guards, adoption, and writes.
+        if (owned.isEmpty() && host.splitGrapheme()) return false;
         if ((letter(key) || key >= '0' && key <= '9')
                 && (literalToken(owned) || owned.isEmpty() && host.literalToken())) {
             Result result = apply(owned + key, "");
@@ -242,8 +292,6 @@ public final class WordComposer {
         if (owned.isEmpty() && (key == 'w' || key == 'W') && host.digitWordStart()) return false;
         // A second consecutive space belongs to Gboard's double-space period handling.
         if (key == ' ' && owned.endsWith(" ")) return finishWord() == Result.FAILED;
-        // A caret inside a grapheme is unsupported: stock owns every key there.
-        if (owned.isEmpty() && host.splitGrapheme()) return false;
         if (contextEligible && owned.isEmpty() && (letter(key) || key == '\b')) {
             WordOffer offer = host.offerSurroundingWord();
             if (offer != null && offer.adopt()) {
@@ -282,15 +330,21 @@ public final class WordComposer {
         }
         String base = imported ? nfc(owned) : owned;
         NativeEngine.Edit edit = NativeEngine.press(owner, key);
-        if (edit.deleteCount() > base.length()) { preserveWord(); return false; }
+        int editableLen = base.length() - trailingWordStart(base);
+        if (edit.deleteCount() > editableLen) { preserveWord(); return false; }
         String next = base.substring(0, base.length() - edit.deleteCount()) + edit.text();
         boolean boundary = !isWordKey(key);
         int split = boundary ? next.length() : trailingWordStart(next);
         Result result = apply(next.substring(0, split), next.substring(split));
         if (result != Result.APPLIED) return result == Result.FAILED;
         if (next.isEmpty()) clear();
-        else if (boundary && imported) clear();
-        else if (boundary && committed.length() > SLIDE_THRESHOLD) trimBoundaryHistory();
+        else if (boundary) {
+            if (imported) {
+                imported = false;
+                NativeEngine.reset(owner);
+            }
+            if (committed.length() > SLIDE_THRESHOLD) trimBoundaryHistory();
+        }
         return true;
     }
 
@@ -307,6 +361,7 @@ public final class WordComposer {
             String suffixNfc = nfc(suffix);
             String fullNfc = beforeNfc + suffixNfc;
             String edited = null;
+            boolean fullModifiedSuffix = false;
             if (NativeEngine.importWord(owner, fullNfc)) {
                 NativeEngine.Edit edit = NativeEngine.press(owner, key);
                 if (edit.deleteCount() <= fullNfc.length()) {
@@ -314,10 +369,14 @@ public final class WordComposer {
                     if (combined.endsWith(suffixNfc)) {
                         String candidate = combined.substring(0, combined.length() - suffixNfc.length());
                         if (!candidate.equals(beforeNfc)) edited = candidate;
+                    } else if (!combined.equals(fullNfc + key)) {
+                        // The full word consumed the Telex key inside the suffix (e.g. ho|ang + s -> hoáng):
+                        // never fall back to beforeNfc alone or tone would misplace onto the wrong vowel (hóang).
+                        fullModifiedSuffix = true;
                     }
                 }
             }
-            if (edited == null && NativeEngine.importWord(owner, beforeNfc)) {
+            if (edited == null && !fullModifiedSuffix && NativeEngine.importWord(owner, beforeNfc)) {
                 NativeEngine.Edit edit = NativeEngine.press(owner, key);
                 if (edit.deleteCount() <= beforeNfc.length()) {
                     String candidate = beforeNfc.substring(0, beforeNfc.length() - edit.deleteCount()) + edit.text();
@@ -355,8 +414,7 @@ public final class WordComposer {
     }
 
     private static String nfc(String value) {
-        return Normalizer.isNormalized(value, Normalizer.Form.NFC)
-            ? value : Normalizer.normalize(value, Normalizer.Form.NFC);
+        return NativeEngine.toNfc(value);
     }
 
     private static boolean isTelexEditKey(char key) {
@@ -376,7 +434,8 @@ public final class WordComposer {
         if (!owned.isEmpty() && !imported && !literalMode) {
             String next = owned;
             NativeEngine.Edit edit = NativeEngine.press(owner, '\n');
-            if (edit.deleteCount() <= owned.length() && edit.text().endsWith("\n")) {
+            int editableLen = owned.length() - trailingWordStart(owned);
+            if (edit.deleteCount() <= editableLen && edit.text().endsWith("\n")) {
                 next = owned.substring(0, owned.length() - edit.deleteCount())
                     + edit.text().substring(0, edit.text().length() - 1);
             }
@@ -409,18 +468,21 @@ public final class WordComposer {
         }
         return text.substring(from);
     }
-    static boolean isLiteralToken(String token) {
+    public static boolean isLiteralToken(String token) {
         int marker = -1;
         for (int i = 0; i < token.length(); i++) {
             char c = token.charAt(i);
             if (c == '@' || c == '.' || c == '_' || c == ':') { marker = i; break; }
         }
-        if (marker < 2 || marker < 3 && token.charAt(marker) == '.') return false;
+        if (marker < 1) return false;
+        char markerChar = token.charAt(marker);
+        if (markerChar == '.' && marker < 3) return false;
+        if (markerChar == ':' && marker < 2) return false;
         for (int i = 0; i < marker; i++) {
             char c = token.charAt(i);
             if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9')) return false;
         }
-        if (token.charAt(marker) != ':') return true;
+        if (markerChar != ':') return true;
         int after = marker + 1;
         int rem = token.length() - after;
         if (rem == 0) return true;
@@ -454,6 +516,7 @@ public final class WordComposer {
         return from;
     }
     private static boolean wordCharacter(int codePoint) {
+        if (RenderedWord.isVariationSelector(codePoint)) return false;
         int type = Character.getType(codePoint);
         return Character.isLetterOrDigit(codePoint) || codePoint == '_'
             || type == Character.NON_SPACING_MARK || type == Character.COMBINING_SPACING_MARK;

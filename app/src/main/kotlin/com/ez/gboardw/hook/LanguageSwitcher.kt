@@ -49,9 +49,13 @@ internal class LanguageSwitcher internal constructor(
     fun localeOf(entry: Any): Locale? =
         runCatching { fetchLocale(entry) }.getOrNull()
 
-    fun currentLocale(): Locale? {
+    fun currentEntry(): Any? {
         val manager = fetchManager() ?: return null
-        val current = runCatching { fetchCurrentEntry(manager) }.getOrNull() ?: return null
+        return runCatching { fetchCurrentEntry(manager) }.getOrNull()
+    }
+
+    fun currentLocale(): Locale? {
+        val current = currentEntry() ?: return null
         return runCatching { fetchLocale(current) }.getOrNull()
     }
 
@@ -59,20 +63,18 @@ internal class LanguageSwitcher internal constructor(
         val base = ensureCache()
         if (base.isEmpty()) return emptyList()
         val override = activeLangOverride?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
-        val manager = fetchManager()
-        val current = if (override == null && manager != null) {
-            runCatching { fetchCurrentEntry(manager) }.getOrNull()
-        } else null
-        var matchedDirect = false
-        if (current != null) {
-            matchedDirect = base.any { it.entry == current }
-        }
+        val current = currentEntry()
+        val currentItem = if (current != null) base.firstOrNull { it.entry == current } else null
+        val useDirect = currentItem != null && (override == null || currentItem.langTag == override)
         val fallback = override ?: fallbackActiveLang.lowercase(Locale.ROOT)
-        return base.map { item ->
-            val active = if (override == null && matchedDirect) {
+        val fallbackIdx = if (!useDirect && fallback.isNotEmpty()) {
+            base.indexOfFirst { it.langTag == fallback }
+        } else -1
+        return base.mapIndexed { idx, item ->
+            val active = if (useDirect) {
                 item.entry == current
             } else {
-                fallback.isNotEmpty() && item.langTag == fallback
+                idx == fallbackIdx
             }
             LanguageOption(
                 entry = item.entry,
@@ -167,7 +169,7 @@ internal class LanguageSwitcher internal constructor(
                     fetchLocale = { entry -> (localeMethod.invoke(entry) as? Locale) ?: Locale.ROOT },
                     switchReason = reason,
                     switchToNextMethod = switchNext,
-                ).apply { warmCache() }
+                )
             }.getOrNull()
         }
 

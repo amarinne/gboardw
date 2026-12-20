@@ -36,6 +36,8 @@ internal data class ActiveClipInfo(
     val sensitive: Boolean,
     val chipLabel: String,
     val contentDesc: String,
+    val clipId: Int = 0,
+    val fieldToken: Any? = null,
 )
 
 internal enum class PasteOutcome {
@@ -146,9 +148,17 @@ internal class AutoPasteController internal constructor(
     @Volatile private var activeHelperRef: WeakReference<Any>? = null
     @Volatile private var probedItemClass: Class<*>? = null
     @Volatile private var contentAccessor: ClipContentAccessor? = null
+    @Volatile private var cachedClip: ActiveClipInfo? = null
 
     fun trackHelper(helper: Any?) {
         if (helper != null) activeHelperRef = WeakReference(helper)
+    }
+
+    /** Thread-safe cached clip info for off-main callers (never walks Android Views). */
+    fun cachedClipInfo(): ActiveClipInfo? = cachedClip
+
+    fun clearCachedClip() {
+        cachedClip = null
     }
 
     fun hasActiveClip(): Boolean {
@@ -158,12 +168,15 @@ internal class AutoPasteController internal constructor(
         return runCatching { proactiveSuggestionsField.get(helper) != null }.getOrDefault(false)
     }
 
-    fun activeClipInfo(): ActiveClipInfo? {
-        val helper = activeHelperRef?.get() ?: return null
+    fun activeClipInfo(fieldToken: Any? = null): ActiveClipInfo? {
+        val helper = activeHelperRef?.get() ?: run { cachedClip = null; return null }
         val items = runCatching { clipItemsField.get(helper) as? List<*> }.getOrNull()
-        if (items == null || items.isEmpty()) return null
-        if (!runCatching { proactiveSuggestionsField.get(helper) != null }.getOrDefault(false)) return null
-        val firstClip = items[0] ?: return null
+        if (items == null || items.isEmpty()) { cachedClip = null; return null }
+        if (!runCatching { proactiveSuggestionsField.get(helper) != null }.getOrDefault(false)) {
+            cachedClip = null
+            return null
+        }
+        val firstClip = items[0] ?: run { cachedClip = null; return null }
 
         val accessor = accessorFor(firstClip.javaClass)
         val content = accessor.read(firstClip)
@@ -173,38 +186,96 @@ internal class AutoPasteController internal constructor(
         val maskedByView = viewText.isNotEmpty() && isMaskedText(viewText) && viewText != content.text
         val sensitive = maskedByView || (content.itemType and SENSITIVE_ITEM_TYPE_FLAG) != 0
         val displaySource = if (viewText.isNotEmpty()) viewText else content.text
-        val label = formatStripLabel(displaySource, content.uri, sensitive) ?: return null
+        val label = formatStripLabel(displaySource, content.uri, sensitive) ?: run { cachedClip = null; return null }
         val contentDesc = if (sensitive) {
             "Paste clipboard"
         } else {
             "Paste ${label.removePrefix("$CLIP_ICON ")}"
         }
-        return ActiveClipInfo(
+        val info = ActiveClipInfo(
             fullText = content.text,
             uri = content.uri,
             sensitive = sensitive,
             chipLabel = label,
             contentDesc = contentDesc,
+            clipId = System.identityHashCode(firstClip),
+            fieldToken = fieldToken,
         )
+        cachedClip = info
+        return info
     }
 
-    fun triggerPaste(ims: InputMethodService?): PasteOutcome {
+    /**
+     * Pure pre-validation called BEFORE tearing down active composition (`beforeExternalPaste()`):
+     * verifies the tapped paste chip matches the current field, active proactive suggestions,
+     * and live first clipboard item.
+     */
+    fun canTriggerPaste(expectedClip: ActiveClipInfo?, currentFieldToken: Any? = null): Boolean {
+        if (expectedClip != null && expectedClip.fieldToken != null &&
+            currentFieldToken != null && expectedClip.fieldToken !== currentFieldToken) {
+            return false
+        }
+        val helper = activeHelperRef?.get() ?: return false
+        if (!runCatching { proactiveSuggestionsField.get(helper) != null }.getOrDefault(false)) {
+            cachedClip = null
+            return false
+        }
+        val items = runCatching { clipItemsField.get(helper) as? List<*> }.getOrNull()
+        val firstClip = items?.firstOrNull() ?: return false
+        val content = accessorFor(firstClip.javaClass).read(firstClip)
+        if (expectedClip != null) {
+            if (expectedClip.clipId != 0 && System.identityHashCode(firstClip) != expectedClip.clipId) {
+                return false
+            }
+            if (content.text != expectedClip.fullText || content.uri != expectedClip.uri) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun triggerPaste(
+        ims: InputMethodService?,
+        expectedClip: ActiveClipInfo? = null,
+        currentFieldToken: Any? = null,
+    ): PasteOutcome {
+        if (expectedClip != null && expectedClip.fieldToken != null &&
+            currentFieldToken != null && expectedClip.fieldToken !== currentFieldToken) {
+            return PasteOutcome.NONE
+        }
         val helper = activeHelperRef?.get() ?: return PasteOutcome.NONE
+        if (!runCatching { proactiveSuggestionsField.get(helper) != null }.getOrDefault(false)) {
+            cachedClip = null
+            return PasteOutcome.NONE
+        }
         val items = runCatching { clipItemsField.get(helper) as? List<*> }.getOrNull()
         val firstClip = items?.firstOrNull() ?: return PasteOutcome.NONE
+        val content = accessorFor(firstClip.javaClass).read(firstClip)
+        if (expectedClip != null) {
+            if (expectedClip.clipId != 0 && System.identityHashCode(firstClip) != expectedClip.clipId) {
+                return PasteOutcome.NONE
+            }
+            if (content.text != expectedClip.fullText || content.uri != expectedClip.uri) {
+                return PasteOutcome.NONE
+            }
+        }
 
         val primaryView = findPrimaryChipView(helper, firstClip)
         if (primaryView != null) {
             val clicked = runCatching { primaryView.callOnClick() }.getOrDefault(false)
-            if (clicked) return PasteOutcome.NATIVE_CLICK
+            if (clicked) {
+                cachedClip = null
+                return PasteOutcome.NATIVE_CLICK
+            }
         }
 
-        val rawText = accessorFor(firstClip.javaClass).read(firstClip).text
+        val rawText = content.text
         if (rawText.isNotEmpty()) {
             val committed = runCatching {
                 ims?.currentInputConnection?.commitText(rawText, 1) == true
             }.getOrDefault(false)
             if (committed) {
+                cachedClip = null
                 runCatching { dismissMethod?.invoke(helper, 0) }
                 return PasteOutcome.FALLBACK_COMMIT
             }
@@ -398,13 +469,13 @@ internal class ClipboardHistoryBridge internal constructor(
 ) {
     fun loadPersistentHistory(context: Any?, includeHeaders: Boolean): Any? = runCatching {
         val unpinned = (queryItemsMethod.invoke(
-            null, context, "(item_type & 1) = 0 AND (item_type & 2) = 0", null, "timestamp DESC"
+            null, context, "(item_type & 1) = 0 AND (item_type & 2) = 0", null, "timestamp DESC LIMIT 200"
         ) as? List<*>)?.filterNotNull() ?: emptyList()
         val pinned = (queryItemsMethod.invoke(
-            null, context, "(item_type & 1) != 0", null, "timestamp DESC"
+            null, context, "(item_type & 1) != 0", null, "timestamp DESC LIMIT 200"
         ) as? List<*>)?.filterNotNull() ?: emptyList()
         val other = (queryItemsMethod.invoke(
-            null, context, "(item_type & 1) = 0 AND (item_type & 2) != 0", null, "timestamp DESC"
+            null, context, "(item_type & 1) = 0 AND (item_type & 2) != 0", null, "timestamp DESC LIMIT 200"
         ) as? List<*>)?.filterNotNull() ?: emptyList()
 
         val merged = ClipboardHistoryPolicy.mergeAndDeduplicate(
