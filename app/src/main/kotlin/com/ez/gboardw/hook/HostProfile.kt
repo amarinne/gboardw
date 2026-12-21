@@ -17,6 +17,8 @@ internal object HostProfile {
         "setCurrentEntry", "enabledEntries", "autoPasteExpired", "autoPasteDismiss",
         "keyThrottlerInit", "keyThrottlerInterval",
         "clipboardTimeLimit", "clipboardAdapterTrim",
+        "clipboardItemFromClip", "clipboardEntityExtract", "clipboardPasteText",
+        "icCommitText", "icWrapperReplace", "icWrapperCommit",
         "subtypeSwitch", "softKeyboardViewClear", "delightResetDecoder",
         "spacebarUpdate",
     )
@@ -39,7 +41,10 @@ internal object HostProfile {
                 val type = MethodType.fromMethodDescriptorString(member.substring(open), loader)
                 val method = owner.getDeclaredMethod(member.substring(0, open), *type.parameterArray())
                 require(method.returnType == type.returnType())
-                require(Modifier.isStatic(method.modifiers) == (role == "ownChange" || role == "enabledEntries" || role == "autoPasteExpired" || role == "clipboardTimeLimit"))
+                require(Modifier.isStatic(method.modifiers) == (
+                    role == "ownChange" || role == "enabledEntries" || role == "autoPasteExpired" ||
+                    role == "clipboardTimeLimit" || role == "clipboardPasteText" || role == "icCommitText"
+                ))
                 require(role == "managerReceiver" || !method.isBridge && !method.isSynthetic)
                 method.isAccessible = true; methods[role] = method
             } else {

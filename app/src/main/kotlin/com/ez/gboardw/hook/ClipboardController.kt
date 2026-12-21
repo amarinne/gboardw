@@ -1,14 +1,21 @@
 package com.ez.gboardw.hook
 
+import android.content.ClipData
 import android.content.Context
 import android.inputmethodservice.InputMethodService
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputConnection
 import android.widget.TextView
 import java.lang.ref.WeakReference
+import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.function.Consumer
 
 /**
  * Policy for Gboard's native AutoPasteSuggestionHelper:
@@ -47,26 +54,33 @@ internal enum class PasteOutcome {
 }
 
 /**
- * Shared semantic probe for Gboard's ClipItem -> ClipItemContent fields (text, uri, itemType).
+ * Shared semantic probe for Gboard's ClipItem -> ClipItemContent fields (text, uri, itemType, isSensitive).
  */
 internal class ClipContentAccessor(
     private val contentField: Field?,
     private val textField: Field?,
     private val uriField: Field?,
     private val itemTypeField: Field?,
+    private val isSensitiveField: Field? = null,
 ) {
-    data class ClipContent(val text: String, val uri: String, val itemType: Int)
+    data class ClipContent(
+        val text: String,
+        val uri: String,
+        val itemType: Int,
+        val isSensitive: Boolean = false,
+    )
 
     fun read(item: Any): ClipContent {
-        val content = runCatching { contentField?.get(item) }.getOrNull() ?: return ClipContent("", "", 0)
+        val content = runCatching { contentField?.get(item) }.getOrNull() ?: return ClipContent("", "", 0, false)
         val text = runCatching { textField?.get(content) as? String }.getOrNull().orEmpty()
         val uri = runCatching { uriField?.get(content) as? String }.getOrNull().orEmpty()
         val itemType = runCatching { itemTypeField?.getInt(content) ?: 0 }.getOrDefault(0)
-        return ClipContent(text, uri, itemType)
+        val isSensitive = runCatching { isSensitiveField?.getBoolean(content) ?: false }.getOrDefault(false)
+        return ClipContent(text, uri, itemType, isSensitive)
     }
 
     fun dedupKey(item: Any): String? {
-        val (text, uri, _) = read(item)
+        val (text, uri, _, _) = read(item)
         if (text.isEmpty() && uri.isEmpty()) return null
         return if (text.isNotEmpty()) "t:$text" else "u:$uri"
     }
@@ -81,7 +95,7 @@ internal class ClipContentAccessor(
                 !Modifier.isStatic(f.modifiers) && !f.type.isPrimitive && f.type != CharSequence::class.java &&
                     f.type.declaredFields.count { !Modifier.isStatic(it.modifiers) && it.type == String::class.java } >= 3
             }?.apply { isAccessible = true }
-            if (contentField == null) return ClipContentAccessor(null, null, null, null)
+            if (contentField == null) return ClipContentAccessor(null, null, null, null, null)
 
             val contentType = contentField.type
             val strFields = contentType.declaredFields.filter { f ->
@@ -90,6 +104,9 @@ internal class ClipContentAccessor(
             val intFields = contentType.declaredFields.filter { f ->
                 !Modifier.isStatic(f.modifiers) && f.type == Int::class.javaPrimitiveType
             }.onEach { it.isAccessible = true }
+            val boolFields = contentType.declaredFields.filter { f ->
+                !Modifier.isStatic(f.modifiers) && f.type == Boolean::class.javaPrimitiveType
+            }.onEach { it.isAccessible = true }
             val probeCtor = contentType.declaredConstructors.firstOrNull { c ->
                 c.parameterCount >= 5 && c.parameterTypes[0] == String::class.java
             }?.apply { isAccessible = true }
@@ -97,6 +114,7 @@ internal class ClipContentAccessor(
             var textField: Field? = null
             var uriField: Field? = null
             var itemTypeField: Field? = null
+            var isSensitiveField: Field? = null
             if (probeCtor != null) {
                 val sampleContent = runCatching {
                     val args: Array<Any?> = Array(probeCtor.parameterCount) { idx ->
@@ -104,7 +122,7 @@ internal class ClipContentAccessor(
                             String::class.java -> "__GWC${idx}__"
                             Int::class.javaPrimitiveType -> 7300 + idx
                             Long::class.javaPrimitiveType -> 0L
-                            Boolean::class.javaPrimitiveType -> false
+                            Boolean::class.javaPrimitiveType -> true
                             else -> null
                         }
                     }
@@ -120,9 +138,14 @@ internal class ClipContentAccessor(
                     itemTypeField = if (itemTypeMarker != null) {
                         intFields.firstOrNull { runCatching { it.getInt(sampleContent) == itemTypeMarker }.getOrDefault(false) }
                     } else null
+                    if (contentStr.contains("isSensitive=true")) {
+                        isSensitiveField = boolFields.singleOrNull {
+                            runCatching { it.getBoolean(sampleContent) }.getOrDefault(false)
+                        }
+                    }
                 }
             }
-            return ClipContentAccessor(contentField, textField, uriField, itemTypeField)
+            return ClipContentAccessor(contentField, textField, uriField, itemTypeField, isSensitiveField)
         }
     }
 }
@@ -149,6 +172,7 @@ internal class AutoPasteController internal constructor(
     @Volatile private var probedItemClass: Class<*>? = null
     @Volatile private var contentAccessor: ClipContentAccessor? = null
     @Volatile private var cachedClip: ActiveClipInfo? = null
+    @Volatile var longClipCache: LongClipCache? = null
 
     fun trackHelper(helper: Any?) {
         if (helper != null) activeHelperRef = WeakReference(helper)
@@ -184,7 +208,7 @@ internal class AutoPasteController internal constructor(
         val viewText = primaryView?.let(::findFirstTextViewText).orEmpty()
 
         val maskedByView = viewText.isNotEmpty() && isMaskedText(viewText) && viewText != content.text
-        val sensitive = maskedByView || (content.itemType and SENSITIVE_ITEM_TYPE_FLAG) != 0
+        val sensitive = maskedByView || content.isSensitive
         val displaySource = if (viewText.isNotEmpty()) viewText else content.text
         val label = formatStripLabel(displaySource, content.uri, sensitive) ?: run { cachedClip = null; return null }
         val contentDesc = if (sensitive) {
@@ -227,7 +251,8 @@ internal class AutoPasteController internal constructor(
             if (expectedClip.clipId != 0 && System.identityHashCode(firstClip) != expectedClip.clipId) {
                 return false
             }
-            if (content.text != expectedClip.fullText || content.uri != expectedClip.uri) {
+            if ((content.text !== expectedClip.fullText && content.text != expectedClip.fullText) ||
+                content.uri != expectedClip.uri) {
                 return false
             }
         }
@@ -255,7 +280,8 @@ internal class AutoPasteController internal constructor(
             if (expectedClip.clipId != 0 && System.identityHashCode(firstClip) != expectedClip.clipId) {
                 return PasteOutcome.NONE
             }
-            if (content.text != expectedClip.fullText || content.uri != expectedClip.uri) {
+            if ((content.text !== expectedClip.fullText && content.text != expectedClip.fullText) ||
+                content.uri != expectedClip.uri) {
                 return PasteOutcome.NONE
             }
         }
@@ -269,10 +295,19 @@ internal class AutoPasteController internal constructor(
             }
         }
 
-        val rawText = content.text
+        val rawText = longClipCache?.resolve(content.text) ?: content.text
         if (rawText.isNotEmpty()) {
+            val ic = ims?.currentInputConnection
             val committed = runCatching {
-                ims?.currentInputConnection?.commitText(rawText, 1) == true
+                ClipboardTextSafety.commitTextChunked(
+                    ic = ic,
+                    text = rawText,
+                    asyncExecutor = ClipboardTextSafety.pasteExecutor,
+                    isStillActive = {
+                        val live = runCatching { ims?.currentInputConnection }.getOrNull()
+                        live == null || live === ic
+                    },
+                )
             }.getOrDefault(false)
             if (committed) {
                 cachedClip = null
@@ -328,12 +363,17 @@ internal class AutoPasteController internal constructor(
         // Cap length without adding a manual ellipsis: Gboard's chip_candidate_layout
         // AutoCenterScaleTextView scales and ellipsizes to the exact slot pixel width.
         private const val MAX_LABEL_CODEPOINTS = 24
-        private const val SENSITIVE_ITEM_TYPE_FLAG = 4
+        private const val MAX_LABEL_SCAN_CHARS = 160
         private val WHITESPACE_REGEX = Regex("\\s+")
 
         fun formatStripLabel(text: String, uri: String, sensitive: Boolean): String? {
             if (sensitive) return "$CLIP_ICON •••••"
-            val collapsed = WHITESPACE_REGEX.replace(text, " ").trim()
+            val sample = if (text.length > MAX_LABEL_SCAN_CHARS) {
+                text.substring(0, ClipboardTextSafety.safeBoundary(text, MAX_LABEL_SCAN_CHARS))
+            } else {
+                text
+            }
+            val collapsed = WHITESPACE_REGEX.replace(sample, " ").trim()
             if (collapsed.isNotEmpty()) {
                 val preview = truncateCodePoints(collapsed, MAX_LABEL_CODEPOINTS)
                 return "$CLIP_ICON $preview"
@@ -469,13 +509,13 @@ internal class ClipboardHistoryBridge internal constructor(
 ) {
     fun loadPersistentHistory(context: Any?, includeHeaders: Boolean): Any? = runCatching {
         val unpinned = (queryItemsMethod.invoke(
-            null, context, "(item_type & 1) = 0 AND (item_type & 2) = 0", null, "timestamp DESC LIMIT 200"
+            null, context, "(item_type & 1) = 0 AND (item_type & 2) = 0", null, "timestamp DESC LIMIT 100"
         ) as? List<*>)?.filterNotNull() ?: emptyList()
         val pinned = (queryItemsMethod.invoke(
-            null, context, "(item_type & 1) != 0", null, "timestamp DESC LIMIT 200"
+            null, context, "(item_type & 1) != 0", null, "timestamp DESC LIMIT 120"
         ) as? List<*>)?.filterNotNull() ?: emptyList()
         val other = (queryItemsMethod.invoke(
-            null, context, "(item_type & 1) = 0 AND (item_type & 2) != 0", null, "timestamp DESC LIMIT 200"
+            null, context, "(item_type & 1) = 0 AND (item_type & 2) != 0", null, "timestamp DESC LIMIT 50"
         ) as? List<*>)?.filterNotNull() ?: emptyList()
 
         val merged = ClipboardHistoryPolicy.mergeAndDeduplicate(
@@ -545,6 +585,534 @@ internal class ClipboardHistoryBridge internal constructor(
                 headerOther = other,
                 contentAccessor = ClipContentAccessor.probe(itemClass),
             )
+        }.getOrNull()
+    }
+}
+
+/**
+ * Pure text-boundary and IPC-chunking helpers for long clipboard entries and verbatim symbols:
+ * - Raises capture beyond Gboard's 20,000-char limit while staying safely under Android's 2 MB
+ *   SQLite CursorWindow row budget.
+ * - Never slices mid-UTF-16 surrogate pair or mid-CRLF (\r\n).
+ * - Splits large InputConnection commits into safe ~16 KB UTF-16 chunks inside a batch edit so
+ *   Binder IPC never fails with TransactionTooLargeException.
+ */
+internal object ClipboardTextSafety {
+    const val MAX_DB_CHARS: Int = 500_000
+    const val MAX_DB_UTF8_BYTES: Int = 1_200_000
+    const val MAX_ENTITY_EXTRACT_CHARS: Int = 4_000
+    const val PASTE_CHUNK_CHARS: Int = 16_384
+    // Window size (~196 KB UTF-16) stays well below Android's 512 KB kernel oneway Binder limit.
+    // Pastes up to ~98K chars complete synchronously in one atomic batch edit; ultra-long pastes
+    // run off Gboard's main thread on [pasteExecutor] with verified drain barriers between windows.
+    const val SYNC_BARRIER_CHARS: Int = 98_304
+    const val BARRIER_TIMEOUT_THRESHOLD_MS: Long = 1_800L
+    const val MAX_BARRIER_RETRIES: Int = 6
+
+    val pasteExecutor: ExecutorService by lazy {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "gboardw-paste").apply { isDaemon = true }
+        }
+    }
+
+    fun safeBoundary(text: CharSequence, limit: Int): Int {
+        var end = limit.coerceIn(0, text.length)
+        if (end in 1 until text.length) {
+            val prev = text[end - 1]
+            val next = text[end]
+            if (Character.isHighSurrogate(prev) && Character.isLowSurrogate(next)) {
+                end--
+            } else if (prev == '\r' && next == '\n') {
+                end--
+            }
+        }
+        return end
+    }
+
+    fun safeStorageSlice(
+        text: CharSequence,
+        maxChars: Int = MAX_DB_CHARS,
+        maxUtf8Bytes: Int = MAX_DB_UTF8_BYTES,
+    ): String {
+        val len = text.length
+        if (len == 0) return ""
+        if (len <= maxChars && len.toLong() * 3L <= maxUtf8Bytes.toLong()) {
+            return text.toString()
+        }
+        val charLimit = minOf(len, maxChars)
+        var i = 0
+        var bytes = 0
+        while (i < charLimit) {
+            val c = text[i]
+            if (c.code <= 0x7F) {
+                if (bytes + 1 > maxUtf8Bytes) break
+                bytes += 1
+                i += 1
+            } else if (c.code <= 0x7FF) {
+                if (bytes + 2 > maxUtf8Bytes) break
+                bytes += 2
+                i += 1
+            } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(text[i + 1])) {
+                if (i + 2 > charLimit || bytes + 4 > maxUtf8Bytes) break
+                bytes += 4
+                i += 2
+            } else {
+                if (bytes + 3 > maxUtf8Bytes) break
+                bytes += 3
+                i += 1
+            }
+        }
+        val end = safeBoundary(text, i)
+        return if (end == len) text.toString() else text.subSequence(0, end).toString()
+    }
+
+    fun safeChunkEnd(
+        text: CharSequence,
+        start: Int,
+        maxChunkChars: Int = PASTE_CHUNK_CHARS,
+    ): Int {
+        val step = maxChunkChars.coerceAtLeast(2)
+        val rawEnd = minOf(text.length, start + step)
+        if (rawEnd >= text.length) return text.length
+        val safe = safeBoundary(text, rawEnd)
+        return if (safe > start) safe else rawEnd
+    }
+
+    fun splitForCommit(
+        text: CharSequence,
+        maxChunkChars: Int = PASTE_CHUNK_CHARS,
+    ): List<CharSequence> {
+        if (text.length <= maxChunkChars) return listOf(text)
+        val result = ArrayList<CharSequence>((text.length / maxChunkChars) + 1)
+        var offset = 0
+        while (offset < text.length) {
+            val end = safeChunkEnd(text, offset, maxChunkChars)
+            result.add(text.subSequence(offset, end))
+            offset = end
+        }
+        return result
+    }
+
+    fun commitTextChunked(
+        ic: InputConnection?,
+        text: CharSequence,
+        maxChunkChars: Int = PASTE_CHUNK_CHARS,
+        syncBarrierChars: Int = SYNC_BARRIER_CHARS,
+        asyncExecutor: Executor? = null,
+        isStillActive: () -> Boolean = { true },
+        clockNanos: () -> Long = System::nanoTime,
+    ): Boolean {
+        if (ic == null || !isStillActive()) return false
+        if (text.length <= maxChunkChars) return ic.commitText(text, 1)
+        if (asyncExecutor != null && syncBarrierChars > 0 && text.length > syncBarrierChars) {
+            asyncExecutor.execute {
+                commitTextChunkedSync(ic, text, maxChunkChars, syncBarrierChars, isStillActive, clockNanos)
+            }
+            return true
+        }
+        return commitTextChunkedSync(ic, text, maxChunkChars, syncBarrierChars, isStillActive, clockNanos)
+    }
+
+    private fun commitTextChunkedSync(
+        ic: InputConnection,
+        text: CharSequence,
+        maxChunkChars: Int,
+        syncBarrierChars: Int,
+        isStillActive: () -> Boolean,
+        clockNanos: () -> Long,
+    ): Boolean {
+        var offset = 0
+        var windowChars = 0
+        var inBatch = false
+        return try {
+            ic.beginBatchEdit()
+            inBatch = true
+            while (offset < text.length) {
+                if (!isStillActive()) return false
+                val end = safeChunkEnd(text, offset, maxChunkChars)
+                if (!ic.commitText(text.subSequence(offset, end), 1)) return false
+                windowChars += (end - offset)
+                offset = end
+                if (offset < text.length && syncBarrierChars > 0 && windowChars >= syncBarrierChars) {
+                    ic.endBatchEdit()
+                    inBatch = false
+                    if (!drainOneWayQueue(ic, isStillActive, clockNanos)) return false
+                    ic.beginBatchEdit()
+                    inBatch = true
+                    windowChars = 0
+                }
+            }
+            true
+        } finally {
+            if (inBatch) runCatching { ic.endBatchEdit() }
+        }
+    }
+
+    // Two-way Binder barrier: Android's RemoteInputConnection times out at 2000 ms if the target
+    // app is still laying out a huge window; retry until a fast reply confirms the queue drained.
+    private fun drainOneWayQueue(
+        ic: InputConnection,
+        isStillActive: () -> Boolean,
+        clockNanos: () -> Long,
+    ): Boolean {
+        for (attempt in 0 until MAX_BARRIER_RETRIES) {
+            if (!isStillActive()) return false
+            val startNs = clockNanos()
+            runCatching { ic.getCursorCapsMode(0) }
+            if (!isStillActive()) return false
+            val elapsedMs = (clockNanos() - startNs) / 1_000_000L
+            if (elapsedMs < BARRIER_TIMEOUT_THRESHOLD_MS) return true
+        }
+        return false
+    }
+}
+
+/**
+ * Bounded in-memory sidecar preserving ultra-long clipboard payloads that exceed SQLite's safe
+ * CursorWindow budget so auto-paste and recent clipboard pastes still deliver 100% of the text.
+ */
+internal class LongClipCache(
+    private val maxEntries: Int = 2,
+    private val maxTotalChars: Int = 2_000_000,
+) {
+    private data class Entry(
+        val dbLength: Int,
+        val dbHash: Int,
+        val dbPrefix: String,
+        val dbSuffix: String,
+        val fullText: String,
+    )
+
+    private val lock = Any()
+    private val entries = ArrayDeque<Entry>(maxEntries)
+    private var totalChars = 0
+
+    fun remember(dbText: String, fullText: String) {
+        if (fullText.length <= dbText.length || fullText.length > maxTotalChars) return
+        val entry = Entry(
+            dbLength = dbText.length,
+            dbHash = dbText.hashCode(),
+            dbPrefix = dbText.take(64),
+            dbSuffix = dbText.takeLast(64),
+            fullText = fullText,
+        )
+        synchronized(lock) {
+            for (i in entries.size - 1 downTo 0) {
+                val e = entries[i]
+                if (e.dbLength == entry.dbLength && e.dbHash == entry.dbHash &&
+                    e.dbPrefix == entry.dbPrefix && e.dbSuffix == entry.dbSuffix) {
+                    totalChars -= e.fullText.length
+                    entries.removeAt(i)
+                    break
+                }
+            }
+            while (entries.size >= maxEntries || (entries.isNotEmpty() && totalChars + entry.fullText.length > maxTotalChars)) {
+                totalChars -= entries.removeFirst().fullText.length
+            }
+            entries.addLast(entry)
+            totalChars += entry.fullText.length
+        }
+    }
+
+    fun resolve(candidate: String): String {
+        if (candidate.isEmpty()) return candidate
+        val len = candidate.length
+        val hash = candidate.hashCode()
+        synchronized(lock) {
+            for (i in entries.size - 1 downTo 0) {
+                val e = entries[i]
+                if (e.dbLength == len && e.dbHash == hash &&
+                    candidate.startsWith(e.dbPrefix) && candidate.endsWith(e.dbSuffix) &&
+                    e.fullText.startsWith(candidate)) {
+                    return e.fullText
+                }
+            }
+        }
+        return candidate
+    }
+}
+
+/**
+ * Restores full clipboard text when Gboard's ClipboardDataHandler truncates at 20,000 chars and
+ * suppresses slow/failing TextClassifier entity extraction on huge documents.
+ */
+internal class ClipboardCaptureController internal constructor(
+    private val contentAccessor: ClipContentAccessor,
+    private val setTextMethod: Method,
+    private val longClipCache: LongClipCache,
+) {
+    fun restoreFullText(item: Any?, clipData: ClipData?): Boolean {
+        if (item == null || clipData == null || clipData.itemCount <= 0) return false
+        val rawText = runCatching { clipData.getItemAt(0)?.text }.getOrNull() ?: return false
+        val currentText = contentAccessor.read(item).text
+        if (rawText.length <= currentText.length) return false
+        val dbText = ClipboardTextSafety.safeStorageSlice(rawText)
+        if (dbText == currentText) return false
+        val ok = runCatching { setTextMethod.invoke(item, dbText); true }.getOrDefault(false)
+        if (ok && rawText.length > dbText.length) {
+            longClipCache.remember(dbText, rawText.toString())
+        }
+        return ok
+    }
+
+    fun shouldSkipEntityExtraction(item: Any?): Boolean {
+        if (item == null) return false
+        return contentAccessor.read(item).text.length > ClipboardTextSafety.MAX_ENTITY_EXTRACT_CHARS
+    }
+
+    companion object {
+        fun from(itemClass: Class<*>, longClipCache: LongClipCache): ClipboardCaptureController? = runCatching {
+            val setText = itemClass.declaredMethods.single { m ->
+                !Modifier.isStatic(m.modifiers) && m.returnType == Void.TYPE &&
+                    m.parameterCount == 1 && m.parameterTypes[0] == String::class.java
+            }.apply { isAccessible = true }
+            ClipboardCaptureController(
+                contentAccessor = ClipContentAccessor.probe(itemClass),
+                setTextMethod = setText,
+                longClipCache = longClipCache,
+            )
+        }.getOrNull()
+    }
+}
+
+/**
+ * Rewrites Gboard's -10141 clipboard ReplaceTextInfo event so clipboard pastes ALWAYS bypass
+ * Delight5 native text processing (forwardToDecoder = false), preserving zero-width chars,
+ * symbols, combining marks, and code verbatim across all lengths.
+ */
+internal class ClipboardPasteRewriter internal constructor(
+    private val actionsField: Field,
+    private val codeField: Field,
+    private val payloadField: Field,
+    private val intentionField: Field,
+    private val actionCtor: Constructor<*>,
+) {
+    private data class ReplaceInfoAccess(
+        val type: Class<*>,
+        val ctor: Constructor<*>,
+        val beforeField: Field,
+        val afterField: Field,
+        val newTextField: Field,
+        val forwardField: Field,
+        val reasonField: Field,
+        val autoSpaceField: Field,
+        val scriptConvField: Field,
+        val paramOrder: IntArray,
+    )
+
+    @Volatile private var infoAccess: ReplaceInfoAccess? = null
+
+    fun wrapConsumer(
+        original: Consumer<Any>,
+        resolvedText: String?,
+        onRewritten: (() -> Unit)? = null,
+    ): Consumer<Any> = Consumer { event ->
+        if (runCatching { rewriteEvent(event, resolvedText) }.getOrDefault(false)) {
+            onRewritten?.invoke()
+        }
+        original.accept(event)
+    }
+
+    internal fun rewriteEvent(event: Any?, resolvedText: String? = null): Boolean {
+        if (event == null) return false
+        @Suppress("UNCHECKED_CAST")
+        val actions = actionsField.get(event) as? Array<Any?> ?: return false
+        if (actions.size != 1) return false
+        val action = actions[0] ?: return false
+        if (codeField.getInt(action) != KEYCODE_REPLACE_TEXT) return false
+        val payload = payloadField.get(action) ?: return false
+        val access = accessFor(payload.javaClass, payload) ?: return false
+        val forward = access.forwardField.getBoolean(payload)
+        val existingText = access.newTextField.get(payload) as? CharSequence ?: ""
+        val targetText: CharSequence = if (resolvedText != null && resolvedText.length > existingText.length) {
+            resolvedText
+        } else {
+            existingText
+        }
+        if (!forward && targetText === existingText) return false
+        val values = arrayOf<Any?>(
+            access.beforeField.getInt(payload),
+            access.afterField.getInt(payload),
+            targetText,
+            false, // forwardToDecoder = false: never mangle clipboard text via Delight5
+            access.reasonField.get(payload),
+            access.autoSpaceField.getBoolean(payload),
+            access.scriptConvField.getBoolean(payload),
+        )
+        val args = Array<Any?>(7) { idx -> values[access.paramOrder[idx]] }
+        val rewritten = access.ctor.newInstance(*args)
+        val intention = intentionField.get(action)
+        actions[0] = actionCtor.newInstance(KEYCODE_REPLACE_TEXT, intention, rewritten, Int.MAX_VALUE)
+        return true
+    }
+
+    private fun accessFor(type: Class<*>, sample: Any): ReplaceInfoAccess? {
+        val cached = infoAccess
+        if (cached != null && cached.type === type) return cached
+        return probeReplaceInfo(type, sample)?.also { infoAccess = it }
+    }
+
+    companion object {
+        const val KEYCODE_REPLACE_TEXT = -10141
+        private val BEFORE_REGEX = Regex("beforeLength=(\\d+)")
+        private val AFTER_REGEX = Regex("afterLength=(\\d+)")
+
+        fun from(access: Access): ClipboardPasteRewriter? = runCatching {
+            val actionsField = access.field("actions")
+            val codeField = access.field("code")
+            val payloadField = access.field("payload")
+            val actionClass = actionsField.type.componentType
+            val intentionField = actionClass.declaredFields.single { f ->
+                !Modifier.isStatic(f.modifiers) && f.type.isEnum
+            }.apply { isAccessible = true }
+            val actionCtor = actionClass.declaredConstructors.single { c ->
+                c.parameterCount == 4 &&
+                    c.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                    c.parameterTypes[1] == intentionField.type &&
+                    c.parameterTypes[2] == Any::class.java &&
+                    c.parameterTypes[3] == Int::class.javaPrimitiveType
+            }.apply { isAccessible = true }
+            ClipboardPasteRewriter(
+                actionsField = actionsField,
+                codeField = codeField,
+                payloadField = payloadField,
+                intentionField = intentionField,
+                actionCtor = actionCtor,
+            )
+        }.getOrNull()
+
+        private fun probeReplaceInfo(type: Class<*>, sample: Any): ReplaceInfoAccess? = runCatching {
+            val ctor = type.declaredConstructors.single { c ->
+                c.parameterCount == 7 &&
+                    c.parameterTypes.count { it == Int::class.javaPrimitiveType } == 2 &&
+                    c.parameterTypes.count { it == Boolean::class.javaPrimitiveType } == 3 &&
+                    c.parameterTypes.count { it == CharSequence::class.java } == 1 &&
+                    c.parameterTypes.count { it.isEnum } == 1
+            }.apply { isAccessible = true }
+
+            val intFields = type.declaredFields.filter {
+                !Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType
+            }.onEach { it.isAccessible = true }
+            val boolFields = type.declaredFields.filter {
+                !Modifier.isStatic(it.modifiers) && it.type == Boolean::class.javaPrimitiveType
+            }.onEach { it.isAccessible = true }
+            val textField = type.declaredFields.single {
+                !Modifier.isStatic(it.modifiers) && it.type == CharSequence::class.java
+            }.apply { isAccessible = true }
+            val reasonField = type.declaredFields.single {
+                !Modifier.isStatic(it.modifiers) && it.type.isEnum
+            }.apply { isAccessible = true }
+            val sampleReason = reasonField.get(sample) ?: reasonField.type.enumConstants?.firstOrNull() ?: return null
+
+            // Identify int parameter/field mapping with distinct markers 71 and 72.
+            val intParamIndices = ctor.parameterTypes.indices.filter { ctor.parameterTypes[it] == Int::class.javaPrimitiveType }
+            val boolParamIndices = ctor.parameterTypes.indices.filter { ctor.parameterTypes[it] == Boolean::class.javaPrimitiveType }
+            val textParamIdx = ctor.parameterTypes.indexOfFirst { it == CharSequence::class.java }
+            val reasonParamIdx = ctor.parameterTypes.indexOfFirst { it.isEnum }
+
+            fun instantiate(i0: Int, i1: Int, b0: Boolean, b1: Boolean, b2: Boolean): Any {
+                val args = arrayOfNulls<Any>(7)
+                args[intParamIndices[0]] = i0
+                args[intParamIndices[1]] = i1
+                args[textParamIdx] = "__GW__"
+                args[reasonParamIdx] = sampleReason
+                args[boolParamIndices[0]] = b0
+                args[boolParamIndices[1]] = b1
+                args[boolParamIndices[2]] = b2
+                return ctor.newInstance(*args)
+            }
+
+            val intProbe = instantiate(71, 72, b0 = false, b1 = false, b2 = false)
+            val intStr = intProbe.toString()
+            val beforeMarker = BEFORE_REGEX.find(intStr)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+            val afterMarker = AFTER_REGEX.find(intStr)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+            val beforeField = intFields.single { it.getInt(intProbe) == beforeMarker }
+            val afterField = intFields.single { it.getInt(intProbe) == afterMarker }
+            val beforeParamIdx = if (beforeMarker == 71) intParamIndices[0] else intParamIndices[1]
+            val afterParamIdx = if (afterMarker == 71) intParamIndices[0] else intParamIndices[1]
+
+            // Identify each of the 3 boolean constructor params and fields independently.
+            var forwardParamIdx = -1
+            var autoSpaceParamIdx = -1
+            var scriptConvParamIdx = -1
+            var forwardField: Field? = null
+            var autoSpaceField: Field? = null
+            var scriptConvField: Field? = null
+            for (k in 0..2) {
+                val probe = instantiate(0, 0, b0 = k == 0, b1 = k == 1, b2 = k == 2)
+                val s = probe.toString()
+                val trueField = boolFields.single { it.getBoolean(probe) }
+                when {
+                    s.contains("forwardToDecoder=true") -> {
+                        forwardParamIdx = boolParamIndices[k]; forwardField = trueField
+                    }
+                    s.contains("enableAutoSpace=true") -> {
+                        autoSpaceParamIdx = boolParamIndices[k]; autoSpaceField = trueField
+                    }
+                    s.contains("needScriptConversion=true") -> {
+                        scriptConvParamIdx = boolParamIndices[k]; scriptConvField = trueField
+                    }
+                }
+            }
+            if (forwardParamIdx < 0 || autoSpaceParamIdx < 0 || scriptConvParamIdx < 0 ||
+                forwardField == null || autoSpaceField == null || scriptConvField == null) {
+                return null
+            }
+
+            // Map each constructor arg slot to logical slot:
+            // 0=before, 1=after, 2=newText, 3=forward, 4=reason, 5=autoSpace, 6=scriptConv.
+            val paramOrder = IntArray(7)
+            paramOrder[beforeParamIdx] = 0
+            paramOrder[afterParamIdx] = 1
+            paramOrder[textParamIdx] = 2
+            paramOrder[forwardParamIdx] = 3
+            paramOrder[reasonParamIdx] = 4
+            paramOrder[autoSpaceParamIdx] = 5
+            paramOrder[scriptConvParamIdx] = 6
+
+            ReplaceInfoAccess(
+                type = type,
+                ctor = ctor,
+                beforeField = beforeField,
+                afterField = afterField,
+                newTextField = textField,
+                forwardField = forwardField,
+                reasonField = reasonField,
+                autoSpaceField = autoSpaceField,
+                scriptConvField = scriptConvField,
+                paramOrder = paramOrder,
+            )
+        }.getOrNull()
+    }
+}
+
+/**
+ * Serialized chunked replaceText bridge for Gboard's InputConnectionWrapper so very long pastes
+ * (including over an active selection or composing span) replace with a single safe leading chunk
+ * and hand the remainder to InputConnectionWrapper.commitText -> InputConnectionUtil.commitText,
+ * where background-thread windowed chunking + Binder sync barriers commit all remaining text in
+ * strict FIFO order without overflowing Android's 512 KB oneway Binder buffer.
+ */
+internal class ChunkedInputConnectionBridge internal constructor(
+    private val commitMethod: Method,
+) {
+    fun replaceTextChunked(
+        wrapper: Any,
+        text: CharSequence,
+        invokeFirst: (CharSequence) -> Unit,
+    ): Boolean {
+        val firstEnd = ClipboardTextSafety.safeChunkEnd(text, 0)
+        invokeFirst(text.subSequence(0, firstEnd))
+        if (firstEnd < text.length) {
+            commitMethod.invoke(wrapper, text.subSequence(firstEnd, text.length), 1)
+        }
+        return false
+    }
+
+    companion object {
+        fun from(access: Access): ChunkedInputConnectionBridge? = runCatching {
+            val commit = access.optionalMethod("icWrapperCommit") ?: return null
+            ChunkedInputConnectionBridge(commitMethod = commit.apply { isAccessible = true })
         }.getOrNull()
     }
 }

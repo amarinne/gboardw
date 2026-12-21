@@ -3,6 +3,7 @@ package com.ez.gboardw.hook
 import android.Manifest
 import android.app.Application
 import android.content.BroadcastReceiver
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -15,6 +16,7 @@ import android.util.SparseArray
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import com.ez.gboardw.engine.GuardedHost
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
@@ -26,6 +28,7 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.Locale
 import java.util.Properties
+import java.util.function.Consumer
 import org.json.JSONObject
 
 class EngineHook : XposedModule() {
@@ -59,10 +62,18 @@ class EngineHook : XposedModule() {
     @Volatile private var maxDispatchNanos = 0L
     @Volatile private var suggestionsAccepted = 0
     @Volatile private var clipsPasted = 0
+    @Volatile private var longClipsCaptured = 0
+    @Volatile private var pastesRewritten = 0
+    @Volatile private var chunkedCommits = 0
     @Volatile private var nativePasteHooked = false
     @Volatile private var autoPaste: AutoPasteController? = null
+    private val longClipCache = LongClipCache()
     @Volatile private var clipboardHistoryHooked = false
     @Volatile private var clipboardAdapterTrimHooked = false
+    @Volatile private var clipboardCaptureHooked = false
+    @Volatile private var clipboardPasteHooked = false
+    @Volatile private var icChunkCommitHooked = false
+    @Volatile private var icChunkReplaceHooked = false
     @Volatile private var nativeCandidates: NativeCandidateBridge? = null
     @Volatile private var editorCandidatesHooked = false
     @Volatile private var globeThrottleLatinHooked = false
@@ -814,11 +825,18 @@ class EngineHook : XposedModule() {
                         .put("max_dispatch_us", maxDispatchUs)
                         .put("suggestions_accepted", suggestionsAccepted)
                         .put("clips_pasted", clipsPasted)
+                        .put("long_clips_captured", longClipsCaptured)
+                        .put("pastes_rewritten", pastesRewritten)
+                        .put("chunked_commits", chunkedCommits)
                         .put("native_paste_hooked", nativePasteHooked)
                         .put("auto_paste_priority_hooked", autoPaste != null)
                         .put("auto_paste_active", autoPaste?.hasActiveClip() ?: false)
                         .put("clipboard_history_hooked", clipboardHistoryHooked)
                         .put("clipboard_adapter_trim_hooked", clipboardAdapterTrimHooked)
+                        .put("clipboard_capture_hooked", clipboardCaptureHooked)
+                        .put("clipboard_paste_hooked", clipboardPasteHooked)
+                        .put("ic_chunk_commit_hooked", icChunkCommitHooked)
+                        .put("ic_chunk_replace_hooked", icChunkReplaceHooked)
                         .put("native_candidates_hooked", nativeCandidates != null)
                         .put("editor_candidates_hooked", editorCandidatesHooked)
                         .put("host_next_word_hooked", nativeCandidates?.hostNextWordHooked ?: false)
@@ -1260,6 +1278,7 @@ class EngineHook : XposedModule() {
                     val helperClass = expired.declaringClass
                     val pasteController = AutoPasteController.from(helperClass, dismiss)
                     if (pasteController != null) {
+                        pasteController.longClipCache = longClipCache
                         autoPaste = pasteController
                         hooks += hook(pasteController.showWithPriorityMethod).intercept { chain ->
                             pasteController.trackHelper(chain.thisObject)
@@ -1336,6 +1355,112 @@ class EngineHook : XposedModule() {
                 if (adapterTrim != null) {
                     hooks += hook(adapterTrim).intercept { null }
                     clipboardAdapterTrimHooked = true
+                }
+            }
+            runCatching {
+                val itemFromClip = access.optionalMethod("clipboardItemFromClip")
+                if (itemFromClip != null) {
+                    val captureController = ClipboardCaptureController.from(itemFromClip.returnType, longClipCache)
+                    if (captureController != null) {
+                        hooks += hook(itemFromClip).intercept { chain ->
+                            val item = chain.proceed()
+                            val clipData = chain.args.getOrNull(1) as? ClipData
+                            if (runCatching { captureController.restoreFullText(item, clipData) }.getOrDefault(false)) {
+                                longClipsCaptured++
+                            }
+                            item
+                        }
+                        val entityExtract = access.optionalMethod("clipboardEntityExtract")
+                        if (entityExtract != null) {
+                            hooks += hook(entityExtract).intercept { chain ->
+                                val item = chain.args.getOrNull(0)
+                                if (runCatching { captureController.shouldSkipEntityExtraction(item) }.getOrDefault(false)) {
+                                    return@intercept null
+                                }
+                                chain.proceed()
+                            }
+                        }
+                        clipboardCaptureHooked = true
+                    }
+                }
+                val pasteMethod = access.optionalMethod("clipboardPasteText")
+                val pasteRewriter = ClipboardPasteRewriter.from(access)
+                if (pasteMethod != null && pasteRewriter != null) {
+                    hooks += hook(pasteMethod).intercept { chain ->
+                        runCatching { session?.beforeExternalPaste() }
+                        lastCommittedWord = ""
+                        @Suppress("UNCHECKED_CAST")
+                        val origConsumer = chain.args.getOrNull(1) as? Consumer<Any>
+                        val rawText = chain.args.getOrNull(3) as? String
+                        val resolved = rawText?.let(longClipCache::resolve)
+                        val result = if (origConsumer != null) {
+                            val wrapped = pasteRewriter.wrapConsumer(origConsumer, resolved) {
+                                pastesRewritten++
+                            }
+                            val nextArgs = chain.args.toTypedArray()
+                            nextArgs[1] = wrapped
+                            if (resolved != null && resolved !== rawText) {
+                                nextArgs[3] = resolved
+                            }
+                            chain.proceed(nextArgs)
+                        } else {
+                            chain.proceed()
+                        }
+                        scheduleStripRefresh()
+                        result
+                    }
+                    clipboardPasteHooked = true
+                }
+                val icWrapperReplace = access.optionalMethod("icWrapperReplace")
+                val chunkBridge = ChunkedInputConnectionBridge.from(access)
+                if (icWrapperReplace != null && chunkBridge != null) {
+                    hooks += hook(icWrapperReplace).intercept { chain ->
+                        val wrapper = chain.thisObject
+                        val text = chain.args.getOrNull(2) as? CharSequence
+                        if (wrapper != null && text != null && text.length > ClipboardTextSafety.PASTE_CHUNK_CHARS) {
+                            chunkedCommits++
+                            val before = chain.args[0]
+                            val after = chain.args[1]
+                            return@intercept chunkBridge.replaceTextChunked(wrapper, text) { firstChunk ->
+                                chain.proceed(arrayOf(before, after, firstChunk, false, false))
+                            }
+                        }
+                        chain.proceed()
+                    }
+                    icChunkReplaceHooked = true
+                }
+                val icCommit = access.optionalMethod("icCommitText")
+                if (icCommit != null) {
+                    hooks += hook(icCommit).intercept { chain ->
+                        val ic = chain.args.getOrNull(0) as? InputConnection
+                        val text = chain.args.getOrNull(1) as? CharSequence
+                        val pos = chain.args.getOrNull(2) as? Int ?: 1
+                        if (ic != null && text != null && text.length > ClipboardTextSafety.PASTE_CHUNK_CHARS && pos == 1) {
+                            chunkedCommits++
+                            val handler = mainHandler
+                            val deferredAsync = java.util.concurrent.Executor { task ->
+                                // Wait for ClipboardUtils.d's trailing -10090 endBatchEdit on the main
+                                // thread before streaming background windows so batch edits never overlap.
+                                if (handler != null && Looper.myLooper() == Looper.getMainLooper()) {
+                                    handler.post { ClipboardTextSafety.pasteExecutor.execute(task) }
+                                } else {
+                                    ClipboardTextSafety.pasteExecutor.execute(task)
+                                }
+                            }
+                            ClipboardTextSafety.commitTextChunked(
+                                ic = ic,
+                                text = text,
+                                asyncExecutor = deferredAsync,
+                                isStillActive = {
+                                    val live = runCatching { imsRef?.get()?.currentInputConnection }.getOrNull()
+                                    live == null || live === ic
+                                },
+                            )
+                            return@intercept null
+                        }
+                        chain.proceed()
+                    }
+                    icChunkCommitHooked = true
                 }
             }
             runCatching {

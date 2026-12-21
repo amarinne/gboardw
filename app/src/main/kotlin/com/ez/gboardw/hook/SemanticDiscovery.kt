@@ -1,15 +1,21 @@
 @file:OptIn(org.luckypray.dexkit.annotations.DexKitExperimentalApi::class)
 package com.ez.gboardw.hook
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.Context
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.Locale
+import java.util.function.Consumer
 import org.luckypray.dexkit.DexKitCacheBridge
 import org.luckypray.dexkit.query.matchers.MethodMatcher
 
 internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.RecyclableBridge, private val loader: ClassLoader) {
-    companion object { const val REVISION = "semantic13" }
+    companion object { const val REVISION = "semantic14" }
 
     private val start = System.nanoTime()
     private var queries = 0
@@ -103,6 +109,7 @@ internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.Recyclabl
         })
         val wrapperReplace = one("wrapper_replace", MethodMatcher.create().usingEqStrings("InputConnectionWrapper.replaceText")
             .returnType(bool).paramTypes(*replaceParams))
+        put("icWrapperReplace", wrapperReplace)
         val wrapperContract = unique("wrapper_contract", wrapperReplace.declaringClass.interfaces.flatMap { it.methods.toList() }
             .filter { it.name == wrapperReplace.name && it.returnType == bool && it.parameterTypes.contentEquals(replaceParams) })
         val forward = one("replace_forward", MethodMatcher.create().returnType(void).paramTypes(*replaceParams)
@@ -222,6 +229,58 @@ internal class SemanticDiscovery(private val bridge: DexKitCacheBridge.Recyclabl
                 .returnType(void).paramCount(0)
                 .usingNumbers(listOf(100, 5)))
             put("clipboardAdapterTrim", adapterTrim)
+        }
+        // Optional long-text & verbatim-symbol clipboard capture/paste/chunking roles.
+        runCatching {
+            val handlerAnchor = one("clipboardHandlerAnchor", MethodMatcher.create()
+                .usingEqStrings("clipboard_primary_uri")
+                .returnType(String::class.java).paramCount(0))
+            val handlerClass = handlerAnchor.declaringClass
+            val itemFromClip = unique("clipboardItemFromClip", handlerClass.declaredMethods.filter {
+                !Modifier.isStatic(it.modifiers) && !it.returnType.isPrimitive && it.returnType != void &&
+                    it.parameterCount == 4 &&
+                    it.parameterTypes[0] == Context::class.java &&
+                    it.parameterTypes[1] == ClipData::class.java &&
+                    it.parameterTypes[2] == ClipDescription::class.java &&
+                    it.parameterTypes[3] == bool
+            })
+            put("clipboardItemFromClip", itemFromClip)
+            val itemClass = itemFromClip.returnType
+            val entityExtract = handlerClass.declaredMethods.singleOrNull {
+                !Modifier.isStatic(it.modifiers) && !it.returnType.isPrimitive && it.returnType != void &&
+                    it.parameterCount == 2 && it.parameterTypes[0] == itemClass
+            }
+            if (entityExtract != null) {
+                put("clipboardEntityExtract", entityExtract)
+            }
+        }
+        runCatching {
+            val utilsAnchor = one("clipboardUtilsAnchor", MethodMatcher.create()
+                .usingEqStrings("Displayed a banner to let users know that the current application does not support pasting images."))
+            val pasteText = unique("clipboardPasteText", utilsAnchor.declaringClass.declaredMethods.filter {
+                Modifier.isStatic(it.modifiers) && it.returnType == void && it.parameterCount == 6 &&
+                    it.parameterTypes[0] == Context::class.java &&
+                    it.parameterTypes[1] == Consumer::class.java &&
+                    it.parameterTypes[2] == EditorInfo::class.java &&
+                    it.parameterTypes[3] == String::class.java &&
+                    it.parameterTypes[4] == String::class.java
+            })
+            put("clipboardPasteText", pasteText)
+        }
+        runCatching {
+            val icCommit = one("icCommitText", MethodMatcher.create()
+                .usingEqStrings("InputConnectionUtil.commitText")
+                .returnType(void).paramTypes(InputConnection::class.java, CharSequence::class.java, int))
+            if (Modifier.isStatic(icCommit.modifiers)) {
+                put("icCommitText", icCommit)
+            }
+        }
+        runCatching {
+            val wrapperCommit = one("icWrapperCommit", MethodMatcher.create()
+                .declaredClass(wrapperReplace.declaringClass)
+                .usingEqStrings("InputConnectionWrapper.commitText")
+                .returnType(void).paramTypes(CharSequence::class.java, int))
+            put("icWrapperCommit", wrapperCommit)
         }
         // Optional language-switch accelerator roles (all gracefully skipped if host layout changes).
         runCatching {

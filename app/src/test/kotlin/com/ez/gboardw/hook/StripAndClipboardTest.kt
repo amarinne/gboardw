@@ -251,8 +251,8 @@ class StripAndClipboardTest {
         assertFalse(textClip.sensitive)
         assertEquals("${AutoPasteController.CLIP_ICON} Xin chào thế giới", textClip.chipLabel)
 
-        // Sensitive clip (itemType bit 4) masks preview.
-        helper.clips = listOf(FakeClipItem(FakeClipContent("top-secret", "", 4, 0, "", 0)))
+        // Sensitive clip (isSensitive=true) masks preview.
+        helper.clips = listOf(FakeClipItem(FakeClipContent("top-secret", "", 0, 0, "", 0, isSensitive = true)))
         val secretClip = controller.activeClipInfo()
         assertNotNull(secretClip)
         assertTrue(secretClip!!.sensitive)
@@ -325,13 +325,25 @@ class StripAndClipboardTest {
         @JvmField val entityType: Int,
         @JvmField val uri: String,
         @JvmField val viewType: Int,
+        @JvmField val isSensitive: Boolean = false,
     ) {
         override fun toString(): String =
-            "frb[text=$text, htmlText=$htmlText, itemType=$itemType, entityType=$entityType, uri=$uri, viewType=$viewType]"
+            "frd[text=$text, htmlText=$htmlText, itemType=$itemType, entityType=$entityType, uri=$uri, viewType=$viewType, isSensitive=$isSensitive]"
     }
 
     @Suppress("unused")
-    private class FakeClipItem(@JvmField val content: FakeClipContent) {
+    private class FakeClipItem(@JvmField var content: FakeClipContent) {
+        fun setText(text: String) {
+            content = FakeClipContent(
+                text = text,
+                htmlText = content.htmlText,
+                itemType = content.itemType,
+                entityType = content.entityType,
+                uri = content.uri,
+                viewType = content.viewType,
+                isSensitive = content.isSensitive,
+            )
+        }
         override fun toString(): String = "ClipItem{ clipItemContent = $content }"
         companion object {
             @JvmField val RECENT = FakeClipItem(FakeClipContent("", "", 0, 0, "", 1))
@@ -832,5 +844,260 @@ class StripAndClipboardTest {
         bridge.claimStripForWord(ime2)
         assertTrue(bridge.isOwningStrip)
         assertEquals(0, bridge.publishedCount)
+    }
+
+    @Test fun clipboardTextSafetyPreservesSurrogatesCrlfAndLongTextsWithoutTruncation() {
+        // Surrogate pair across boundary 20,000 must not be split into a lone high surrogate.
+        val sur = "A".repeat(19_999) + "🎉" + "TAIL"
+        assertEquals(19_999, ClipboardTextSafety.safeBoundary(sur, 20_000))
+        // Storage slice keeps full 50k text intact (far above Gboard's 20k cap).
+        val long50k = "Tiếng Việt !@#\$%^&*()_+-=[]{}|;:'\",.<>/?~`\\ \u200B 🎉\r\n".repeat(1_000)
+        assertTrue(long50k.length > 45_000)
+        assertEquals(long50k, ClipboardTextSafety.safeStorageSlice(long50k))
+
+        // UTF-8 byte budget caps cleanly without splitting 4-byte emoji or CRLF.
+        val emojiStream = "🎉".repeat(20) // 40 UTF-16 chars, 80 UTF-8 bytes
+        val cappedEmoji = ClipboardTextSafety.safeStorageSlice(emojiStream, maxChars = 100, maxUtf8Bytes = 10)
+        assertEquals("🎉🎉", cappedEmoji) // 8 bytes, no half-surrogate
+        assertFalse(Character.isHighSurrogate(cappedEmoji.last()))
+
+        val crlfText = "12345\r\n67890"
+        assertEquals(5, ClipboardTextSafety.safeBoundary(crlfText, 6))
+
+        // Chunk splitting preserves every single character, zero-width char, emoji, and CRLF.
+        val chunks = ClipboardTextSafety.splitForCommit(sur, maxChunkChars = 20_000)
+        assertEquals(2, chunks.size)
+        assertEquals(19_999, chunks[0].length)
+        assertEquals("🎉TAIL", chunks[1].toString())
+        assertEquals(sur, chunks.joinToString(""))
+
+        val smallChunks = ClipboardTextSafety.splitForCommit(crlfText, maxChunkChars = 6)
+        assertEquals(listOf("12345", "\r\n6789", "0"), smallChunks.map { it.toString() })
+        assertEquals(crlfText, smallChunks.joinToString(""))
+    }
+
+    @Test fun longClipCacheResolvesUltraLongPayloadAndBoundsCapacity() {
+        val cache = LongClipCache(maxEntries = 2, maxTotalChars = 1_000)
+        val db1 = "A".repeat(100)
+        val full1 = db1 + "TAIL1_!@#\$%"
+        cache.remember(db1, full1)
+        assertEquals(full1, cache.resolve(db1))
+        assertEquals("other", cache.resolve("other"))
+        assertEquals("A".repeat(99) + "B", cache.resolve("A".repeat(99) + "B"))
+
+        val db2 = "B".repeat(100)
+        val full2 = db2 + "TAIL2"
+        val db3 = "C".repeat(100)
+        val full3 = db3 + "TAIL3"
+        cache.remember(db2, full2)
+        cache.remember(db3, full3)
+        // Oldest entry (db1) evicted by maxEntries=2.
+        assertEquals(db1, cache.resolve(db1))
+        assertEquals(full2, cache.resolve(db2))
+        assertEquals(full3, cache.resolve(db3))
+    }
+
+    @Test fun clipboardCaptureControllerSkipsEntityExtractionForLongTextAndRestoresTruncatedItem() {
+        val cache = LongClipCache()
+        val controller = ClipboardCaptureController.from(FakeClipItem::class.java, cache)
+        assertNotNull(controller)
+
+        val shortItem = FakeClipItem(FakeClipContent("hello", "", 0, 0, "", 0))
+        val longItem = FakeClipItem(FakeClipContent("X".repeat(ClipboardTextSafety.MAX_ENTITY_EXTRACT_CHARS + 1), "", 0, 0, "", 0))
+        assertFalse(controller!!.shouldSkipEntityExtraction(shortItem))
+        assertTrue(controller.shouldSkipEntityExtraction(longItem))
+    }
+
+    @Suppress("unused")
+    private enum class FakeIntention { DECODE, COMMIT }
+
+    @Suppress("unused")
+    private enum class FakeReplaceReason { REPLACE_UNKNOWN, REPLACE_CLIPBOARD_PASTE }
+
+    @Suppress("unused")
+    private class FakeReplaceTextInfo(
+        @JvmField val beforeLength: Int,
+        @JvmField val afterLength: Int,
+        @JvmField val newText: CharSequence,
+        @JvmField val forwardToDecoder: Boolean,
+        @JvmField val reason: FakeReplaceReason,
+        @JvmField val enableAutoSpace: Boolean,
+        @JvmField val needScriptConversion: Boolean,
+    ) {
+        override fun toString(): String =
+            "ReplaceTextInfo(beforeLength=$beforeLength, afterLength=$afterLength, newText=$newText, " +
+                "forwardToDecoder=$forwardToDecoder, reason=$reason, enableAutoSpace=$enableAutoSpace, " +
+                "needScriptConversion=$needScriptConversion)"
+    }
+
+    @Suppress("unused")
+    private class FakeKeyAction(
+        @JvmField val code: Int,
+        @JvmField val intention: FakeIntention?,
+        @JvmField val payload: Any?,
+        @JvmField val hash: Int,
+    )
+
+    @Suppress("unused")
+    private class FakeKeyEvent(@JvmField val actions: Array<FakeKeyAction>)
+
+    @Test fun clipboardPasteRewriterForcesForwardToDecoderFalseAndSubstitutesResolvedText() {
+        val rewriter = ClipboardPasteRewriter(
+            actionsField = FakeKeyEvent::class.java.getDeclaredField("actions").apply { isAccessible = true },
+            codeField = FakeKeyAction::class.java.getDeclaredField("code").apply { isAccessible = true },
+            payloadField = FakeKeyAction::class.java.getDeclaredField("payload").apply { isAccessible = true },
+            intentionField = FakeKeyAction::class.java.getDeclaredField("intention").apply { isAccessible = true },
+            actionCtor = FakeKeyAction::class.java.declaredConstructors.single().apply { isAccessible = true },
+        )
+
+        // Short symbol paste (<= 500 chars) had forwardToDecoder=true -> must be rewritten to false.
+        val symText = "a\u200Bb !@#\$%^&*() 🎉"
+        val pasteInfo = FakeReplaceTextInfo(0, 0, symText, true, FakeReplaceReason.REPLACE_CLIPBOARD_PASTE, false, false)
+        val pasteEvent = FakeKeyEvent(arrayOf(FakeKeyAction(-10141, FakeIntention.COMMIT, pasteInfo, Int.MAX_VALUE)))
+        val received = ArrayList<FakeKeyEvent>()
+        var rewriteCount = 0
+        val wrapped = rewriter.wrapConsumer({ e -> received.add(e as FakeKeyEvent) }, symText) { rewriteCount++ }
+        wrapped.accept(pasteEvent)
+
+        assertEquals(1, rewriteCount)
+        assertEquals(1, received.size)
+        val rewritten = received[0].actions[0].payload as FakeReplaceTextInfo
+        assertFalse(rewritten.forwardToDecoder)
+        assertEquals(symText, rewritten.newText)
+        assertEquals(FakeReplaceReason.REPLACE_CLIPBOARD_PASTE, rewritten.reason)
+        assertEquals(FakeIntention.COMMIT, received[0].actions[0].intention)
+
+        // Non-paste event (-10090) passes through untouched.
+        val batchEvent = FakeKeyEvent(arrayOf(FakeKeyAction(-10090, null, 0, Int.MAX_VALUE)))
+        wrapped.accept(batchEvent)
+        assertEquals(1, rewriteCount)
+        assertEquals(0, batchEvent.actions[0].payload)
+
+        // Ultra-long resolvedText replaces truncated DB payload even when forwardToDecoder was already false.
+        val truncated = "X".repeat(600)
+        val full = truncated + "_FULL_TAIL"
+        val longInfo = FakeReplaceTextInfo(0, 0, truncated, false, FakeReplaceReason.REPLACE_CLIPBOARD_PASTE, false, false)
+        val longEvent = FakeKeyEvent(arrayOf(FakeKeyAction(-10141, FakeIntention.COMMIT, longInfo, Int.MAX_VALUE)))
+        assertTrue(rewriter.rewriteEvent(longEvent, full))
+        val rewrittenLong = longEvent.actions[0].payload as FakeReplaceTextInfo
+        assertFalse(rewrittenLong.forwardToDecoder)
+        assertEquals(full, rewrittenLong.newText)
+    }
+
+    @Suppress("unused")
+    private class FakeIcWrapper {
+        val committed = ArrayList<CharSequence>()
+        fun commitText(text: CharSequence, pos: Int) {
+            assertEquals(1, pos)
+            committed.add(text)
+        }
+    }
+
+    @Test fun chunkedInputConnectionBridgeHandsFirstChunkToReplaceAndRemainderToCommitWithVerifiedDrain() {
+        val wrapper = FakeIcWrapper()
+        val bridge = ChunkedInputConnectionBridge(
+            commitMethod = FakeIcWrapper::class.java.getDeclaredMethod("commitText", CharSequence::class.java, Int::class.javaPrimitiveType),
+        )
+
+        // Medium-long transcript (~52K chars <= SYNC_BARRIER_CHARS): single atomic batch, 0 barriers, no async hop.
+        val medium = "SYM_!@#\$%\u200B🎉\r\n".repeat(4_000)
+        val mediumOut = StringBuilder()
+        var firstLen = 0
+        val stillComposing = bridge.replaceTextChunked(wrapper, medium) { first ->
+            firstLen = first.length
+            mediumOut.append(first)
+        }
+        assertFalse(stillComposing)
+        assertTrue(firstLen <= ClipboardTextSafety.PASTE_CHUNK_CHARS)
+        assertEquals(1, wrapper.committed.size)
+
+        val mediumOps = ArrayList<String>()
+        var asyncTasks = 0
+        val inlineAsync = java.util.concurrent.Executor { r -> asyncTasks++; r.run() }
+        fun makeIc(
+            ops: MutableList<String>,
+            out: StringBuilder,
+            onSync: () -> Unit = {},
+        ): android.view.inputmethod.InputConnection = java.lang.reflect.Proxy.newProxyInstance(
+            android.view.inputmethod.InputConnection::class.java.classLoader,
+            arrayOf(android.view.inputmethod.InputConnection::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "beginBatchEdit" -> { ops.add("begin"); true }
+                "endBatchEdit" -> { ops.add("end"); true }
+                "getCursorCapsMode" -> { ops.add("sync"); onSync(); 0 }
+                "commitText" -> {
+                    val s = args!![0] as CharSequence
+                    assertTrue(s.length <= ClipboardTextSafety.PASTE_CHUNK_CHARS)
+                    ops.add("commit:${s.length}")
+                    out.append(s)
+                    true
+                }
+                else -> false
+            }
+        } as android.view.inputmethod.InputConnection
+
+        assertTrue(ClipboardTextSafety.commitTextChunked(makeIc(mediumOps, mediumOut), wrapper.committed[0], asyncExecutor = inlineAsync))
+        assertEquals(medium, mediumOut.toString())
+        assertEquals(0, asyncTasks)
+        assertEquals("begin", mediumOps.first())
+        assertEquals("end", mediumOps.last())
+        assertFalse("medium paste should finish in one batch without barriers", mediumOps.contains("sync"))
+
+        // Ultra-long transcript (~220K chars > SYNC_BARRIER_CHARS): runs on asyncExecutor and retries
+        // a simulated 2000ms RemoteInputConnection timeout until a fast reply proves the queue drained.
+        val huge = "YT_01:23:45 Tiếng Việt !@#\$%\u200B🎉\r\n".repeat(7_000) // ~224K chars
+        val hugeOut = StringBuilder()
+        val hugeOps = ArrayList<String>()
+        var fakeClockNs = 0L
+        var syncCalls = 0
+        val hugeIc = makeIc(hugeOps, hugeOut) {
+            syncCalls++
+            // First barrier attempt simulates a 2000ms timeout; retry returns in 50ms.
+            fakeClockNs += if (syncCalls == 1) 2_000_000_000L else 50_000_000L
+        }
+        assertTrue(
+            ClipboardTextSafety.commitTextChunked(
+                ic = hugeIc,
+                text = huge,
+                asyncExecutor = inlineAsync,
+                clockNanos = { fakeClockNs },
+            ),
+        )
+        assertEquals(1, asyncTasks)
+        assertEquals(huge, hugeOut.toString())
+        assertEquals("begin", hugeOps.first())
+        assertEquals("end", hugeOps.last())
+        // First window timed out once then succeeded on retry -> at least 2 consecutive "sync" calls.
+        val firstSync = hugeOps.indexOf("sync")
+        assertTrue(firstSync > 0)
+        assertEquals("end", hugeOps[firstSync - 1])
+        assertEquals("sync", hugeOps[firstSync + 1])
+        assertEquals("begin", hugeOps[firstSync + 2])
+
+        // Field switch mid-paste aborts cleanly without leaking trailing chunks.
+        var active = true
+        val abortOut = StringBuilder()
+        val abortOps = ArrayList<String>()
+        var commitCount = 0
+        val abortIc = java.lang.reflect.Proxy.newProxyInstance(
+            android.view.inputmethod.InputConnection::class.java.classLoader,
+            arrayOf(android.view.inputmethod.InputConnection::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "beginBatchEdit" -> { abortOps.add("begin"); true }
+                "endBatchEdit" -> { abortOps.add("end"); true }
+                "commitText" -> {
+                    commitCount++
+                    abortOut.append(args!![0] as CharSequence)
+                    if (commitCount == 2) active = false
+                    true
+                }
+                else -> false
+            }
+        } as android.view.inputmethod.InputConnection
+        assertFalse(ClipboardTextSafety.commitTextChunked(abortIc, huge, isStillActive = { active }))
+        assertEquals(2, commitCount)
+        assertEquals("end", abortOps.last())
     }
 }
