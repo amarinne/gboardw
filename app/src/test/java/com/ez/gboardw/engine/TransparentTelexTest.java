@@ -228,6 +228,77 @@ public final class TransparentTelexTest {
     }
 
     @Test
+    public void telexClustersUndoDelayedDAbbreviationsCapsAndEnglishRecovery() {
+        // ươu completion (never after q) and oao modern tone placement.
+        assertEquals("rượu ", run("ruwouj "));
+        assertEquals("hươu ", run("huwou "));
+        assertEquals("bươu ", run("buwou "));
+        assertEquals("thưởu ", run("thuowur "));
+        assertEquals("ngoáo ", run("ngoaos "));
+        assertEquals("khoào ", run("khoaof "));
+
+        // Open uơ only on huơ/khuơ/thuở; coda completes ươ; repeat w undoes cleanly.
+        assertEquals("huơ ", run("huow "));
+        assertEquals("khuơ ", run("khuow "));
+        assertEquals("thuở ", run("thuowr "));
+        assertEquals("hương ", run("huowng "));
+        assertEquals("khương ", run("khuowng "));
+        assertEquals("thương ", run("thuowng "));
+        assertEquals("thuow", run("thuoww"));
+        assertEquals("huow", run("huoww"));
+
+        // Horn undo on ưu / oă / standalone w, and ươ -> uô swap.
+        assertEquals("huuw", run("huwuw"));
+        assertEquals("hoanw", run("hoawnw"));
+        assertEquals("hoangw", run("hoawngw"));
+        assertEquals("wawa ", run("wawa "));
+        assertEquals("wow ", run("wow "));
+        assertEquals("luôn ", run("luwowno "));
+        assertEquals("tiêuw", run("tieeuw"));
+
+        // Delayed đ and delayed đ undo across all rimes.
+        assertEquals("đoạt ", run("doatjd "));
+        assertEquals("đượm ", run("duwowmjd "));
+        assertEquals("điếng ", run("dieengsd "));
+        assertEquals("diud", run("ddiud"));
+        assertEquals("dyd", run("ddyd"));
+        assertEquals("doaid", run("ddoaid"));
+        assertEquals("dươmd", run("dduwowmd"));
+        assertEquals("daddy ", run("daddy "));
+
+        // Vietnamese vowel-less đ abbreviations and ALL-CAPS Telex syllables.
+        assertEquals("đc ", run("ddc "));
+        assertEquals("đt ", run("ddt "));
+        assertEquals("SĐT ", run("SDDT "));
+        assertEquals("HĐND ", run("HDDND "));
+        assertEquals("VĐV ", run("VDDV "));
+        assertEquals("BĐS ", run("BDDS "));
+        assertEquals("BƯƠNG ", run("BUWOWNG "));
+        assertEquals("KHUÂNG ", run("KHUAANG "));
+        assertEquals("CHUỆCH ", run("CHUEECHJ "));
+        assertEquals("KHUỲNH ", run("KHUYNHF "));
+        assertEquals("NGUỶU ", run("NGUYUR "));
+
+        // English words and tech acronyms recover all consumed/peeled/doubled keys.
+        String[] english = {
+            "amazing ", "customized ", "martinez ", "lopez ", "career ", "chorus ",
+            "dessert ", "warring ", "cosmos ", "data ", "deep ", "tween ", "sweets ",
+            "gems ", "ghost ", "susan ", "bosch ", "afar ", "ajar ", "ajax ", "aws ",
+            "disc ", "mics ", "pics ", "tics ", "vics ", "poems ", "tryst ",
+            "zest ", "zoo ", "zaps ", "AWS ", "ASL ", "ASUS ", "SATA ", "NGINX ", "SAAS "
+        };
+        for (String w : english) {
+            assertEquals("English/acronym must stay raw: " + w, w, run(w));
+        }
+
+        // Real Vietnamese and non-English teencode remain intact.
+        assertEquals("buýt ", run("buyst "));
+        assertEquals("zui zẻ ", run("zui zer "));
+        assertEquals("â ", run("aa "));
+        assertEquals("ă ", run("aw "));
+    }
+
+    @Test
     public void momentumBackspaceAndSurroundingTextReediting() {
         // Whole-character Backspace (no peel).
         assertTrace("ddawcs\b\b\b", "d", "đ", "đa", "đă", "đăc", "đắc", "đắ", "đ", "");
