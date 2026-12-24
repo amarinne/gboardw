@@ -10,6 +10,20 @@ class InputPolicyTest {
     @Test fun passwordsEmailsUrlsAndNumericFieldsPassThrough() {
         for (type in listOf(0x81,0x91,0xe1,0xd1,0x21,0x11,2,3,4,0)) assertFalse(InputPolicy.supportsField(type))
     }
+    @Test fun clipboardCaptureBlocksPasswordAndNoPersonalizedLearningFields() {
+        // Text password, visible password, web password, and numeric PIN password (with or without extra flags).
+        for (type in listOf(0x81, 0x91, 0xe1, 0x20081, 0x800e1, 0x12, 0x1012)) {
+            assertTrue("Expected password field: 0x${type.toString(16)}", InputPolicy.isPasswordField(type))
+            assertFalse("Must block clipboard capture for password: 0x${type.toString(16)}", InputPolicy.allowsClipboardCapture(type, 0))
+        }
+        // Incognito / no-personalized-learning blocks capture regardless of inputType.
+        val noLearn = 0x1000000
+        for (type in listOf(0, 1, 0x20001, 0x80001, 0x11, 0x21, 2)) {
+            assertFalse(InputPolicy.isPasswordField(type))
+            assertTrue(InputPolicy.allowsClipboardCapture(type, 0))
+            assertFalse(InputPolicy.allowsClipboardCapture(type, noLearn))
+        }
+    }
     @Test fun physicalModifiersGesturesAndAlternatePayloadsPassThrough() {
         val letter = listOf(29 to "a")
         // Plain physical keys compose normally; shortcuts (Ctrl/Alt/Meta), gestures, and non-ASCII pass through.

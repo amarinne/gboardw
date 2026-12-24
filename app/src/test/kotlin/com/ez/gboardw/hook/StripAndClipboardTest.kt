@@ -175,9 +175,12 @@ class StripAndClipboardTest {
         assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(1))
         assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(11))
         assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(10))
-        // Spurious text-match auto-dismiss (7) and 2-minute timeout (9) are suppressed.
+        // Spurious text-match auto-dismiss (7) and 2-minute timeout (9) are suppressed for normal clips,
+        // while sensitive clips (password managers) must still expire on the 2-minute timeout (9).
         assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(7))
         assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(9))
+        assertTrue(NativeAutoPastePolicy.shouldSuppressDismiss(7, isSensitive = true))
+        assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(9, isSensitive = true))
 
         // PREEMPTIVE_WITH_SUPPRESSION is demoted to PREEMPTIVE so auto-suggestions stay visible
         // while idle empty fields still show Gboard's native paste chip.
@@ -386,13 +389,15 @@ class StripAndClipboardTest {
         val item5 = FakeClipItem(FakeClipContent("five", "", 0, 0, "", 0))
         val item6 = FakeClipItem(FakeClipContent("six", "", 0, 0, "", 0))
         val item7 = FakeClipItem(FakeClipContent("seven", "", 0, 0, "", 0))
+        val secret = FakeClipItem(FakeClipContent("s3cr3t-password", "", 0, 0, "", 0, isSensitive = true))
         val pin1 = FakeClipItem(FakeClipContent("pinned", "", 1, 0, "", 0))
-        FakeClipboardUtils.unpinnedRows = listOf(item1, item2, dup1, item3, item4, item5, item6, item7)
+        FakeClipboardUtils.unpinnedRows = listOf(item1, secret, item2, dup1, item3, item4, item5, item6, item7)
         FakeClipboardUtils.pinnedRows = listOf(pin1)
         FakeClipboardUtils.otherRows = emptyList()
 
         val result = bridge!!.loadPersistentHistory(null, includeHeaders = true) as? List<*>
         assertNotNull(result)
+        assertFalse("Sensitive unpinned clip must never appear in persistent history", result!!.contains(secret))
         assertEquals(
             listOf(
                 FakeClipItem.RECENT,
@@ -897,15 +902,87 @@ class StripAndClipboardTest {
         assertEquals(full3, cache.resolve(db3))
     }
 
-    @Test fun clipboardCaptureControllerSkipsEntityExtractionForLongTextAndRestoresTruncatedItem() {
-        val cache = LongClipCache()
-        val controller = ClipboardCaptureController.from(FakeClipItem::class.java, cache)
-        assertNotNull(controller)
+    @Suppress("unused")
+    private class FakeClipboardHandler {
+        @JvmField var editor: android.view.inputmethod.EditorInfo? = null
+    }
+
+    @Test fun clipboardCaptureControllerBlocksSensitiveLongClipsAndProbesHandlerEditorField() {
+        val cache = LongClipCache(maxEntries = 2, maxTotalChars = 2_000_000)
+        val controller = ClipboardCaptureController.from(
+            FakeClipItem::class.java,
+            cache,
+            FakeClipboardHandler::class.java,
+        )!!
+        assertTrue(controller.hasHandlerEditorField)
 
         val shortItem = FakeClipItem(FakeClipContent("hello", "", 0, 0, "", 0))
         val longItem = FakeClipItem(FakeClipContent("X".repeat(ClipboardTextSafety.MAX_ENTITY_EXTRACT_CHARS + 1), "", 0, 0, "", 0))
-        assertFalse(controller!!.shouldSkipEntityExtraction(shortItem))
+        assertFalse(controller.shouldSkipEntityExtraction(shortItem))
         assertTrue(controller.shouldSkipEntityExtraction(longItem))
+
+        // Sensitive item or EXTRA_IS_SENSITIVE description MUST NOT be restored or stored in LongClipCache.
+        val truncatedSecret = "S".repeat(20_000)
+        val fullSecret = "S".repeat(ClipboardTextSafety.MAX_DB_CHARS + 100)
+        val sensitiveItem = FakeClipItem(FakeClipContent(truncatedSecret, "", 0, 0, "", 0, isSensitive = true))
+        assertFalse(controller.restoreFullTextRaw(sensitiveItem, fullSecret, sensitiveDescription = false))
+        assertEquals(truncatedSecret, sensitiveItem.content.text)
+        assertEquals(truncatedSecret, cache.resolve(truncatedSecret))
+
+        val normalButSensitiveDesc = FakeClipItem(FakeClipContent(truncatedSecret, "", 0, 0, "", 0, isSensitive = false))
+        assertFalse(controller.restoreFullTextRaw(normalButSensitiveDesc, fullSecret, sensitiveDescription = true))
+        assertEquals(truncatedSecret, normalButSensitiveDesc.content.text)
+        assertEquals(truncatedSecret, cache.resolve(truncatedSecret))
+
+        // Normal long clip restores beyond 20,000 chars and populates LongClipCache past DB cap.
+        val normalLong = FakeClipItem(FakeClipContent("N".repeat(20_000), "", 0, 0, "", 0, isSensitive = false))
+        val fullNormal = "N".repeat(ClipboardTextSafety.MAX_DB_CHARS + 100)
+        assertTrue(controller.restoreFullTextRaw(normalLong, fullNormal, sensitiveDescription = false))
+        assertEquals(ClipboardTextSafety.MAX_DB_CHARS, normalLong.content.text.length)
+        assertEquals(fullNormal, cache.resolve(normalLong.content.text))
+    }
+
+    @Test fun autoPasteControllerDetectsSensitiveClipsForTimeoutExpiry() {
+        val dismissMethod = FakeAutoPasteHelper::class.java.getDeclaredMethod("dismiss", Int::class.javaPrimitiveType)
+        val controller = AutoPasteController.from(FakeAutoPasteHelper::class.java, dismissMethod)!!
+        val helper = FakeAutoPasteHelper()
+        controller.trackHelper(helper)
+
+        val normalItem = FakeClipItem(FakeClipContent("hello", "", 0, 0, "", 0, isSensitive = false))
+        val secretItem = FakeClipItem(FakeClipContent("pw123", "", 0, 0, "", 0, isSensitive = true))
+        assertFalse(controller.containsSensitiveClip(listOf(normalItem)))
+        assertTrue(controller.containsSensitiveClip(listOf(secretItem)))
+
+        helper.clips = listOf(secretItem)
+        assertTrue(controller.isActiveClipSensitive())
+        helper.clips = listOf(normalItem)
+        controller.clearCachedClip()
+        assertFalse(controller.isActiveClipSensitive())
+    }
+
+    @Test fun chunkedPasteAbortsWhenInputConnectionClosesOrFieldChanges() {
+        fun proxyIc(): android.view.inputmethod.InputConnection = java.lang.reflect.Proxy.newProxyInstance(
+            android.view.inputmethod.InputConnection::class.java.classLoader,
+            arrayOf(android.view.inputmethod.InputConnection::class.java),
+        ) { _, _, _ -> false } as android.view.inputmethod.InputConnection
+
+        val ic1 = proxyIc()
+        val ic2 = proxyIc()
+        val field1 = Any()
+        val field2 = Any()
+
+        // Same IC + same field stays active.
+        assertTrue(ClipboardTextSafety.isConnectionStillActive(true, ic1, ic1, field1, field1))
+        // App switch / field close sets liveIc = null -> MUST abort (never return true!).
+        assertFalse(ClipboardTextSafety.isConnectionStillActive(true, null, ic1, field1, field1))
+        // Different IC -> MUST abort.
+        assertFalse(ClipboardTextSafety.isConnectionStillActive(true, ic2, ic1, field1, field1))
+        // Same IC but EditorInfo switched (e.g. username -> password field in same app) -> MUST abort.
+        assertFalse(ClipboardTextSafety.isConnectionStillActive(true, ic1, ic1, field1, field2))
+        assertFalse(ClipboardTextSafety.isConnectionStillActive(true, ic1, ic1, field1, null))
+        // Without IMS reference, still verifies field token if captured.
+        assertTrue(ClipboardTextSafety.isConnectionStillActive(false, null, ic1, field1, field1))
+        assertFalse(ClipboardTextSafety.isConnectionStillActive(false, null, ic1, field1, field2))
     }
 
     @Suppress("unused")

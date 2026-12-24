@@ -2,10 +2,14 @@ package com.ez.gboardw.hook
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class FastPairSwitcherTest {
+    @get:Rule val temp = TemporaryFolder()
     private val en = LanguageOption(entry = "entry-en", code = "EN", sublabel = "US", langTag = "en", isActive = false)
     private val vi = LanguageOption(entry = "entry-vi", code = "VI", sublabel = "Việt", langTag = "vi", isActive = false)
     private val ja = LanguageOption(entry = "entry-ja", code = "JA", sublabel = "日本", langTag = "ja", isActive = false)
@@ -177,5 +181,64 @@ class FastPairSwitcherTest {
         switcher.resetForDisabled()
         assertFalse(switcher.virtualViMode)
         assertEquals("en", switcher.effectiveLanguage("en"))
+    }
+
+    @Test
+    fun pendingVirtualViOnEnHostIsConsistentBeforeActivateAndClearsOnToggleOrPopupEn() {
+        val switcher = FastPairSwitcher()
+        switcher.onHostActivated("ko")
+
+        // User selects VI from KO -> queues SwitchHost(en) with pendingVirtualViOnEnActivate = true.
+        assertEquals(
+            PairAction.SwitchHost(en),
+            switcher.onPopupSelect(enabled = true, hostLang = "ko", chosen = vi, options = sixLanguages),
+        )
+        assertEquals(true, switcher.pendingVirtualViOnEnActivate)
+        // Before LatinIme(en).activate() fires, switcher already reports effective "vi" on host "en".
+        assertEquals("vi", switcher.effectiveLanguage("en"))
+
+        // If user taps EN in popup before activate(), it toggles to EN and clears pending VI (never NoOp).
+        assertEquals(
+            PairAction.InstantToggle(toVi = false),
+            switcher.onPopupSelect(enabled = true, hostLang = "en", chosen = en, options = sixLanguages, currentEntry = en.entry),
+        )
+        assertNull(switcher.pendingVirtualViOnEnActivate)
+        assertFalse(switcher.virtualViMode)
+
+        // Same scenario with Globe short-tap before activate(): toggles from pending VI to EN.
+        switcher.onHostActivated("ko")
+        switcher.onPopupSelect(enabled = true, hostLang = "ko", chosen = vi, options = sixLanguages)
+        assertEquals(
+            PairAction.InstantToggle(toVi = false),
+            switcher.onGlobeShortTap(enabled = true, hostLang = "en", options = sixLanguages),
+        )
+        assertNull(switcher.pendingVirtualViOnEnActivate)
+        assertFalse(switcher.virtualViMode)
+    }
+
+    @Test
+    fun processDeathPersistenceAndRemovedViGuard() {
+        val stateFile = temp.newFile("pair_state.properties")
+        val beforeDeath = FastPairSwitcher()
+        beforeDeath.onHostActivated("en")
+        beforeDeath.onGlobeShortTap(enabled = true, hostLang = "en", options = sixLanguages)
+        assertTrue(beforeDeath.virtualViMode)
+        assertTrue(beforeDeath.lastPairWasVi)
+        beforeDeath.saveToFile(stateFile)
+
+        // Fresh instance after process restart restores Virtual VI cleanly on EN host.
+        val afterRestart = FastPairSwitcher()
+        afterRestart.loadFromFile(stateFile)
+        assertTrue(afterRestart.virtualViMode)
+        assertTrue(afterRestart.lastPairWasVi)
+        afterRestart.onHostActivated("en", en.entry, hasViEnabled = true)
+        assertTrue(afterRestart.virtualViMode)
+        assertEquals("vi", afterRestart.effectiveLanguage("en"))
+
+        // If Vietnamese was removed from Gboard settings, activating EN exits Virtual VI cleanly.
+        afterRestart.onHostActivated("en", en.entry, hasViEnabled = false)
+        assertFalse(afterRestart.virtualViMode)
+        assertFalse(afterRestart.lastPairWasVi)
+        assertEquals("en", afterRestart.effectiveLanguage("en"))
     }
 }

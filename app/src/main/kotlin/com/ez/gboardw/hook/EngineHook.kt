@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -89,7 +90,8 @@ class EngineHook : XposedModule() {
     private var imsRef: WeakReference<InputMethodService>? = null
     private var lastInputViewRef: WeakReference<View>? = null
     private var activeImeRef: WeakReference<Any>? = null
-    private var activeEditorInfo: EditorInfo? = null
+    @Volatile private var activeEditorInfo: EditorInfo? = null
+    @Volatile private var currentEditorInfo: EditorInfo? = null
     private var installedAccess: Access? = null
     private var managerFieldRef: Field? = null
     private var predictor: VietnamesePredictor? = null
@@ -156,7 +158,7 @@ class EngineHook : XposedModule() {
                     imsRef = WeakReference(ims)
                     runCatching {
                         tryAttachStrip(ims, lastInputViewRef?.get())
-                        autoPaste?.activeClipInfo(activeEditorInfo)
+                        autoPaste?.activeClipInfo(liveEditorInfo())
                         if (isVirtualViActive()) {
                             spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get())
                         }
@@ -167,16 +169,28 @@ class EngineHook : XposedModule() {
             }
             hook(
                 InputMethodService::class.java.getDeclaredMethod(
+                    "onStartInput", EditorInfo::class.java, Boolean::class.javaPrimitiveType
+                )
+            ).intercept { chain ->
+                val ims = chain.thisObject as? InputMethodService
+                if (ims != null) imsRef = WeakReference(ims)
+                currentEditorInfo = chain.args.getOrNull(0) as? EditorInfo
+                chain.proceed()
+            }
+            hook(
+                InputMethodService::class.java.getDeclaredMethod(
                     "onStartInputView", EditorInfo::class.java, Boolean::class.javaPrimitiveType
                 )
             ).intercept { chain ->
+                val editor = chain.args.getOrNull(0) as? EditorInfo
+                if (editor != null) currentEditorInfo = editor
                 val result = chain.proceed()
                 val ims = chain.thisObject as? InputMethodService
                 if (ims != null) {
                     imsRef = WeakReference(ims)
                     runCatching {
                         tryAttachStrip(ims, lastInputViewRef?.get())
-                        autoPaste?.activeClipInfo(activeEditorInfo)
+                        autoPaste?.activeClipInfo(liveEditorInfo())
                         if (isVirtualViActive()) {
                             spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get())
                         }
@@ -184,6 +198,15 @@ class EngineHook : XposedModule() {
                     }
                 }
                 result
+            }
+            hook(InputMethodService::class.java.getDeclaredMethod("onFinishInput")).intercept { chain ->
+                runCatching {
+                    cancelDeferredToggle()
+                    currentEditorInfo = null
+                    activeEditorInfo = null
+                    autoPaste?.clearCachedClip()
+                }
+                chain.proceed()
             }
             hook(InputMethodService::class.java.getDeclaredMethod("onWindowHidden")).intercept { chain ->
                 runCatching {
@@ -233,6 +256,17 @@ class EngineHook : XposedModule() {
     private fun isVirtualViOrPending(): Boolean =
         isVirtualViActive() || (enabled && fastPair.pendingVirtualViOnEnActivate == true &&
             (lastLanguage == "en" || pendingSwitchLocale?.language?.equals("en", ignoreCase = true) == true))
+
+    private fun liveEditorInfo(): EditorInfo? =
+        currentEditorInfo ?: activeEditorInfo ?: runCatching { imsRef?.get()?.currentInputEditorInfo }.getOrNull()
+
+    private fun persistPairStateAsync() {
+        val dir = directory ?: return
+        val props = fastPair.toProperties()
+        predictor?.submitBackground {
+            runCatching { atomicProperties(File(dir, PAIR_STATE_FILE), props) }
+        }
+    }
 
     private fun liveHostLanguage(switcher: LanguageSwitcher?): String {
         val current = switcher?.currentLocale()?.language?.lowercase(Locale.ROOT)
@@ -336,7 +370,7 @@ class EngineHook : XposedModule() {
                 val learningAllowed = InputPolicy.supportsLearning(capturedEditor.inputType, capturedEditor.imeOptions)
                 session = createSessionFor(ime, access, mgrField, suggestionsAllowed, learningAllowed)
             }
-            if (ime != null) {
+            if (ime != null && session?.suggestionsAllowed == true) {
                 nativeCandidates?.claimStripForWord(ime)
             }
             spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get())
@@ -390,6 +424,7 @@ class EngineHook : XposedModule() {
             mainHandler?.post(task)
         }
         fastPair.recordToggleDuration(System.nanoTime() - startNs)
+        persistPairStateAsync()
     }
 
     private fun executePairTransaction(
@@ -407,6 +442,7 @@ class EngineHook : XposedModule() {
         }
         is PairAction.SwitchHost -> {
             val prevState = fastPair.snapshot()
+            val prevSession = session
             val wasVi = isEffectivelyVi()
             val explicitViToEn = wasVi && action.option.langTag == "en"
             // Never destroy/abandon the active ComposerSession BEFORE switchTo() succeeds.
@@ -419,9 +455,12 @@ class EngineHook : XposedModule() {
             }
             if (switched) {
                 cancelDeferredToggle()
-                if (action.option.langTag != "vi" && session != null) {
+                // Only tear down a leftover prior session that activate()/deactivate() did not
+                // already replace; never destroy a newly created Virtual VI session!
+                if (session === prevSession && prevSession != null && !isEffectivelyVi()) {
                     runCatching { endSession(finish = true, finishForSwitch = explicitViToEn) }
                 }
+                persistPairStateAsync()
                 if (showLoader) {
                     mainHandler?.post {
                         runCatching {
@@ -471,7 +510,7 @@ class EngineHook : XposedModule() {
     }
 
     private fun handleInStripPasteTap(ime: Any?, expectedClip: ActiveClipInfo?) {
-        val currentField = activeEditorInfo
+        val currentField = liveEditorInfo()
         val controller = autoPaste
         // Validate paste chip against current field & live immutable clip snapshot BEFORE
         // tearing down active composition via beforeExternalPaste().
@@ -545,7 +584,7 @@ class EngineHook : XposedModule() {
         val bridge = nativeCandidates ?: return
         val prev = active.previousWord()
         val suggestions = predictor?.suggest(word, prev, 6) ?: emptyList()
-        val clip = autoPaste?.activeClipInfo(activeEditorInfo)
+        val clip = autoPaste?.activeClipInfo(liveEditorInfo())
         stripBar?.candidateSlotCount()
         bridge.publishWord(
             ime = active.ime,
@@ -585,7 +624,7 @@ class EngineHook : XposedModule() {
             }
             if (prev.isNotEmpty()) {
                 val nextItems = predictor?.suggest("", prev, 6) ?: emptyList()
-                val clip = autoPaste?.activeClipInfo(activeEditorInfo)
+                val clip = autoPaste?.activeClipInfo(liveEditorInfo())
                 stripBar?.candidateSlotCount()
                 bridge.publishWord(
                     ime = active.ime,
@@ -770,6 +809,9 @@ class EngineHook : XposedModule() {
         }
         enabled = config.getProperty("enabled", "true") == "true"
         configuredIme = config.getProperty("imeId", "ime_vietnamese")
+        if (enabled) {
+            fastPair.loadFromFile(File(dir, PAIR_STATE_FILE))
+        }
         context.registerReceiver(object : BroadcastReceiver() {
             override fun onReceive(receiverContext: Context, intent: Intent) {
                 if (intent.action == CONFIGURE) {
@@ -783,6 +825,7 @@ class EngineHook : XposedModule() {
                     enabled = enable; configuredIme = id
                     if (!enable) {
                         fastPair.resetForDisabled()
+                        persistPairStateAsync()
                         spacebarController?.applyLabel(isVirtualVi = false, fallbackRoot = lastInputViewRef?.get())
                     }
                     val next = Properties().apply { setProperty("enabled", enable.toString()); setProperty("imeId", id) }
@@ -939,13 +982,23 @@ class EngineHook : XposedModule() {
                         val editor = chain.args[0] as EditorInfo
                         activeImeRef = WeakReference(ime)
                         activeEditorInfo = editor
+                        currentEditorInfo = editor
                         lastLanguage = lang
                         lastIme = imeId
                         pendingSwitchLocale = null
                         cancelDeferredToggle()
                         lastCommittedWord = ""
                         autoPaste?.activeClipInfo(editor)
-                        fastPair.onHostActivated(lang, languageSwitcher?.currentEntry())
+                        val prevVirtualVi = fastPair.virtualViMode
+                        val prevLastPair = fastPair.lastPairWasVi
+                        val hasViEnabled = languageSwitcher?.let { sw ->
+                            val opts = sw.listOptions()
+                            opts.isEmpty() || opts.any { it.langTag == "vi" }
+                        } ?: true
+                        fastPair.onHostActivated(lang, languageSwitcher?.currentEntry(), hasViEnabled = hasViEnabled)
+                        if (fastPair.virtualViMode != prevVirtualVi || fastPair.lastPairWasVi != prevLastPair) {
+                            persistPairStateAsync()
+                        }
                         if (lang != "vi") {
                             switchAccelerator?.cancelPendingViDecoderReset()
                         }
@@ -953,6 +1006,8 @@ class EngineHook : XposedModule() {
                             stripBar?.clearLanguageLoading()
                             if (isVirtualViActive()) {
                                 spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get())
+                            } else if (lang == "en" && prevVirtualVi) {
+                                spacebarController?.applyLabel(isVirtualVi = false, fallbackRoot = lastInputViewRef?.get())
                             }
                         }
                         nativeCandidates?.let { ensureEditorCandidateHooks(ime, it) }
@@ -1288,21 +1343,28 @@ class EngineHook : XposedModule() {
                             } else {
                                 chain.proceed()
                             }
-                            pasteController.activeClipInfo(activeEditorInfo)
+                            pasteController.activeClipInfo(liveEditorInfo())
                             if (session != null && nativeCandidates?.isOwningStrip == true) {
                                 scheduleStripRefresh()
                             }
                             res
                         }
                     }
-                    hooks += hook(expired).intercept {
-                        // Keep Gboard's native clipboard paste chip alive beyond the 2-minute stock timeout.
-                        false
+                    hooks += hook(expired).intercept { chain ->
+                        // Keep non-sensitive paste chips alive beyond the 2-minute stock timeout;
+                        // let sensitive (password manager) clips expire on stock Gboard's timer.
+                        val items = chain.args.getOrNull(0) as? List<*>
+                        if (autoPaste?.containsSensitiveClip(items) == true) {
+                            chain.proceed()
+                        } else {
+                            false
+                        }
                     }
                     hooks += hook(dismiss).intercept { chain ->
                         autoPaste?.trackHelper(chain.thisObject)
                         val code = chain.args.getOrNull(0) as? Int
-                        if (code != null && NativeAutoPastePolicy.shouldSuppressDismiss(code)) {
+                        val sensitive = autoPaste?.isActiveClipSensitive() == true
+                        if (code != null && NativeAutoPastePolicy.shouldSuppressDismiss(code, isSensitive = sensitive)) {
                             return@intercept null
                         }
                         val res = chain.proceed()
@@ -1360,12 +1422,26 @@ class EngineHook : XposedModule() {
             runCatching {
                 val itemFromClip = access.optionalMethod("clipboardItemFromClip")
                 if (itemFromClip != null) {
-                    val captureController = ClipboardCaptureController.from(itemFromClip.returnType, longClipCache)
+                    val captureController = ClipboardCaptureController.from(
+                        itemFromClip.returnType,
+                        longClipCache,
+                        itemFromClip.declaringClass,
+                    )
                     if (captureController != null) {
                         hooks += hook(itemFromClip).intercept { chain ->
+                            if (captureController.shouldBlockCapture(
+                                    chain.thisObject,
+                                    currentEditorInfo,
+                                    activeEditorInfo,
+                                    runCatching { imsRef?.get()?.currentInputEditorInfo }.getOrNull(),
+                                )) {
+                                autoPaste?.clearCachedClip()
+                                return@intercept null
+                            }
                             val item = chain.proceed()
                             val clipData = chain.args.getOrNull(1) as? ClipData
-                            if (runCatching { captureController.restoreFullText(item, clipData) }.getOrDefault(false)) {
+                            val clipDesc = chain.args.getOrNull(2) as? ClipDescription
+                            if (runCatching { captureController.restoreFullText(item, clipData, clipDesc) }.getOrDefault(false)) {
                                 longClipsCaptured++
                             }
                             item
@@ -1447,13 +1523,18 @@ class EngineHook : XposedModule() {
                                     ClipboardTextSafety.pasteExecutor.execute(task)
                                 }
                             }
+                            val capturedEditor = liveEditorInfo()
                             ClipboardTextSafety.commitTextChunked(
                                 ic = ic,
                                 text = text,
                                 asyncExecutor = deferredAsync,
                                 isStillActive = {
-                                    val live = runCatching { imsRef?.get()?.currentInputConnection }.getOrNull()
-                                    live == null || live === ic
+                                    ClipboardTextSafety.isConnectionStillActive(
+                                        ims = imsRef?.get(),
+                                        expectedIc = ic,
+                                        expectedEditor = capturedEditor,
+                                        liveEditor = ::liveEditorInfo,
+                                    )
                                 },
                             )
                             return@intercept null
@@ -1473,7 +1554,7 @@ class EngineHook : XposedModule() {
                         if (active != null && active.ime === ime && active.suggestionsAllowed) {
                             val maxCount = (chain.args.getOrNull(0) as? Int) ?: 6
                             val activeClip = if (Looper.myLooper() == Looper.getMainLooper()) {
-                                autoPaste?.activeClipInfo(activeEditorInfo)
+                                autoPaste?.activeClipInfo(liveEditorInfo())
                             } else {
                                 autoPaste?.cachedClipInfo()
                             }
@@ -1594,6 +1675,7 @@ class EngineHook : XposedModule() {
         const val TARGET = "com.google.android.inputmethod.latin"
         const val DIAGNOSTIC = "com.ez.gboardw.DIAGNOSTIC"
         const val CONFIGURE = "com.ez.gboardw.CONFIGURE"
+        private const val PAIR_STATE_FILE = "pair_state.properties"
     }
 }
 

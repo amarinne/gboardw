@@ -12,6 +12,20 @@ internal object InputPolicy {
 
     fun isNonInsertingControl(code: Int): Boolean = code == 59 || code == 60 || code == 115
 
+    fun isPasswordField(inputType: Int): Boolean {
+        val cls = inputType and 15
+        val variation = inputType and 0xff0
+        return when (cls) {
+            1 -> variation == 0x80 || variation == 0x90 || variation == 0xe0
+            2 -> variation == 0x10
+            else -> false
+        }
+    }
+
+    /** True when clipboard history and auto-paste may capture from this field (never passwords or incognito). */
+    fun allowsClipboardCapture(inputType: Int, imeOptions: Int = 0): Boolean =
+        !isPasswordField(inputType) && (imeOptions and FLAG_NO_PERSONALIZED_LEARNING) == 0
+
     fun supportsField(inputType: Int): Boolean {
         if (inputType and 15 != 1) return false
         return when (inputType and 0xff0) {

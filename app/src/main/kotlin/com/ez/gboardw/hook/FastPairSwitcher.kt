@@ -3,11 +3,13 @@ package com.ez.gboardw.hook
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import java.io.File
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.Locale
+import java.util.Properties
 
 internal enum class PairOutcome {
     /** Leave switching untouched for stock Gboard (e.g. module disabled or missing EN/VI pair). */
@@ -97,8 +99,10 @@ internal class FastPairSwitcher {
         }
     }
 
+    private fun isViOnEnHost(): Boolean = virtualViMode || pendingVirtualViOnEnActivate == true
+
     fun effectiveLanguage(hostLang: String): String =
-        if (hostLang == "en" && virtualViMode) "vi" else hostLang
+        if (hostLang == "en" && isViOnEnHost()) "vi" else hostLang
 
     fun isEffectivelyVi(
         enabled: Boolean,
@@ -107,7 +111,7 @@ internal class FastPairSwitcher {
         configuredIme: String,
     ): Boolean {
         if (!enabled) return false
-        if (hostLang == "en" && virtualViMode) return true
+        if (hostLang == "en" && isViOnEnHost()) return true
         return hostLang == "vi" && hostImeId == configuredIme
     }
 
@@ -148,7 +152,7 @@ internal class FastPairSwitcher {
 
         return when (hostLang) {
             "en" -> {
-                val nextVi = !virtualViMode
+                val nextVi = !isViOnEnHost()
                 val rememberedEn = if (currentEntry != null) currentEntry else lastEnEntry ?: enOpt.entry
                 val rememberedVi = lastViEntry ?: firstVi.entry
                 SwitchTransaction(
@@ -330,10 +334,11 @@ internal class FastPairSwitcher {
             }
             "en" -> when (hostLang) {
                 "en" -> {
+                    val effectiveVi = isViOnEnHost()
                     val sameEn = when {
                         currentEntry != null -> chosen.entry == currentEntry
                         !multiEn -> true
-                        virtualViMode -> chosen.entry == (lastEnEntry ?: enOpt!!.entry)
+                        effectiveVi -> chosen.entry == (lastEnEntry ?: enOpt!!.entry)
                         else -> chosen.isActive
                     }
                     when {
@@ -346,7 +351,7 @@ internal class FastPairSwitcher {
                             nextLastEnEntry = chosen.entry,
                             nextLastViEntry = lastViEntry,
                         )
-                        virtualViMode -> SwitchTransaction(
+                        effectiveVi -> SwitchTransaction(
                             action = PairAction.InstantToggle(toVi = false),
                             nextVirtualViMode = false,
                             nextLastPairWasVi = false,
@@ -450,10 +455,16 @@ internal class FastPairSwitcher {
     }
 
     /** Called when Gboard activates a host LatinIme (or other IME) after a real host switch or field focus. */
-    fun onHostActivated(hostLang: String, currentEntry: Any? = null) {
+    fun onHostActivated(hostLang: String, currentEntry: Any? = null, hasViEnabled: Boolean = true) {
         if (hostLang == "en") {
             if (currentEntry != null) {
                 lastEnEntry = currentEntry
+            }
+            if (!hasViEnabled) {
+                virtualViMode = false
+                pendingVirtualViOnEnActivate = null
+                lastPairWasVi = false
+                return
             }
             val pending = pendingVirtualViOnEnActivate
             if (pending != null) {
@@ -471,6 +482,26 @@ internal class FastPairSwitcher {
                 }
             }
         }
+    }
+
+    fun toProperties(): Properties = Properties().apply {
+        setProperty("virtualVi", virtualViMode.toString())
+        setProperty("lastPairWasVi", lastPairWasVi.toString())
+    }
+
+    fun saveToFile(file: File) {
+        runCatching { atomicProperties(file, toProperties()) }
+    }
+
+    fun loadFromFile(file: File) {
+        if (!file.isFile || file.length() > 4096) return
+        val props = Properties()
+        runCatching { file.inputStream().use { props.load(it) } }.onFailure { return }
+        val restoredVi = props.getProperty("virtualVi", "false") == "true"
+        val restoredLast = props.getProperty("lastPairWasVi", restoredVi.toString()) == "true"
+        virtualViMode = restoredVi
+        lastPairWasVi = restoredLast
+        pendingVirtualViOnEnActivate = null
     }
 
     fun recordToggleDuration(nanos: Long) {

@@ -1,10 +1,12 @@
 package com.ez.gboardw.hook
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.Context
 import android.inputmethodservice.InputMethodService
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.widget.TextView
 import java.lang.ref.WeakReference
@@ -30,11 +32,33 @@ import java.util.function.Consumer
  *   includes the easy-paste option as a native pill alongside suggestions).
  */
 internal object NativeAutoPastePolicy {
-    fun shouldSuppressDismiss(reasonCode: Int): Boolean =
-        reasonCode == 7 || reasonCode == 9
+    fun shouldSuppressDismiss(reasonCode: Int, isSensitive: Boolean = false): Boolean =
+        reasonCode == 7 || (reasonCode == 9 && !isSensitive)
 
     fun shouldDemoteToCoexist(priorityName: String?): Boolean =
         priorityName == "PREEMPTIVE_WITH_SUPPRESSION"
+}
+
+/**
+ * Privacy gate for clipboard capture and retention:
+ * - Blocks capture completely from password fields (text or numeric) and no-personalized-learning fields.
+ * - Detects Android 13+ EXTRA_IS_SENSITIVE clips so they never enter persistent history or LongClipCache.
+ */
+internal object ClipPrivacyPolicy {
+    const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
+
+    fun isSensitiveDescription(description: ClipDescription?): Boolean {
+        if (description == null) return false
+        return runCatching {
+            description.extras?.getBoolean(EXTRA_IS_SENSITIVE, false) == true
+        }.getOrDefault(false)
+    }
+
+    fun allowsCapture(editor: EditorInfo?): Boolean =
+        editor == null || InputPolicy.allowsClipboardCapture(editor.inputType, editor.imeOptions)
+
+    fun shouldBlockCapture(vararg editors: EditorInfo?): Boolean =
+        editors.any { it != null && !allowsCapture(it) }
 }
 
 internal data class ActiveClipInfo(
@@ -192,6 +216,22 @@ internal class AutoPasteController internal constructor(
         return runCatching { proactiveSuggestionsField.get(helper) != null }.getOrDefault(false)
     }
 
+    fun isActiveClipSensitive(): Boolean {
+        cachedClip?.let { return it.sensitive }
+        val helper = activeHelperRef?.get() ?: return false
+        val items = runCatching { clipItemsField.get(helper) as? List<*> }.getOrNull()
+        return containsSensitiveClip(items)
+    }
+
+    fun containsSensitiveClip(items: List<*>?): Boolean {
+        if (items.isNullOrEmpty()) return false
+        for (item in items) {
+            if (item == null) continue
+            if (accessorFor(item.javaClass).read(item).isSensitive) return true
+        }
+        return false
+    }
+
     fun activeClipInfo(fieldToken: Any? = null): ActiveClipInfo? {
         val helper = activeHelperRef?.get() ?: run { cachedClip = null; return null }
         val items = runCatching { clipItemsField.get(helper) as? List<*> }.getOrNull()
@@ -304,8 +344,12 @@ internal class AutoPasteController internal constructor(
                     text = rawText,
                     asyncExecutor = ClipboardTextSafety.pasteExecutor,
                     isStillActive = {
-                        val live = runCatching { ims?.currentInputConnection }.getOrNull()
-                        live == null || live === ic
+                        ClipboardTextSafety.isConnectionStillActive(
+                            ims = ims,
+                            expectedIc = ic,
+                            expectedEditor = currentFieldToken as? EditorInfo,
+                            liveEditor = { runCatching { ims?.currentInputEditorInfo }.getOrNull() },
+                        )
                     },
                 )
             }.getOrDefault(false)
@@ -473,11 +517,13 @@ internal object ClipboardHistoryPolicy {
         maxUnpinned: Int = MAX_UNPINNED_ITEMS,
         maxPinned: Int = MAX_PINNED_ITEMS,
         dedupKey: (T) -> String? = { null },
+        excludeUnpinned: (T) -> Boolean = { false },
     ): List<T> {
         val keptUnpinned = ArrayList<T>(minOf(unpinned.size, maxUnpinned))
         val seenKeys = HashSet<String>()
         for (item in unpinned) {
             if (keptUnpinned.size >= maxUnpinned) break
+            if (excludeUnpinned(item)) continue
             val key = dedupKey(item)
             if (key != null && !seenKeys.add(key)) continue
             keptUnpinned.add(item)
@@ -527,6 +573,7 @@ internal class ClipboardHistoryBridge internal constructor(
             headerPinned = headerPinned,
             headerOther = headerOther,
             dedupKey = contentAccessor::dedupKey,
+            excludeUnpinned = { contentAccessor.read(it).isSensitive },
         )
         copyOfMethod.invoke(null, merged)
     }.getOrNull()
@@ -693,6 +740,32 @@ internal object ClipboardTextSafety {
         return result
     }
 
+    fun isConnectionStillActive(
+        ims: InputMethodService?,
+        expectedIc: InputConnection?,
+        expectedEditor: Any? = null,
+        liveEditor: () -> Any? = { null },
+    ): Boolean = isConnectionStillActive(
+        hasService = ims != null,
+        liveIc = if (ims != null) runCatching { ims.currentInputConnection }.getOrNull() else null,
+        expectedIc = expectedIc,
+        expectedEditor = expectedEditor,
+        liveEditor = liveEditor(),
+    )
+
+    internal fun isConnectionStillActive(
+        hasService: Boolean,
+        liveIc: InputConnection?,
+        expectedIc: InputConnection?,
+        expectedEditor: Any? = null,
+        liveEditor: Any? = null,
+    ): Boolean {
+        if (expectedIc == null) return false
+        if (hasService && liveIc !== expectedIc) return false
+        if (expectedEditor != null && liveEditor !== expectedEditor) return false
+        return true
+    }
+
     fun commitTextChunked(
         ic: InputConnection?,
         text: CharSequence,
@@ -840,11 +913,35 @@ internal class ClipboardCaptureController internal constructor(
     private val contentAccessor: ClipContentAccessor,
     private val setTextMethod: Method,
     private val longClipCache: LongClipCache,
+    private val handlerEditorField: Field? = null,
 ) {
-    fun restoreFullText(item: Any?, clipData: ClipData?): Boolean {
+    fun shouldBlockCapture(handler: Any?, vararg editors: EditorInfo?): Boolean {
+        val field = handlerEditorField
+        val handlerEditor = if (handler != null && field != null) {
+            runCatching { field.get(handler) as? EditorInfo }.getOrNull()
+        } else null
+        return ClipPrivacyPolicy.shouldBlockCapture(handlerEditor, *editors)
+    }
+
+    fun restoreFullText(
+        item: Any?,
+        clipData: ClipData?,
+        clipDescription: ClipDescription? = null,
+    ): Boolean {
         if (item == null || clipData == null || clipData.itemCount <= 0) return false
         val rawText = runCatching { clipData.getItemAt(0)?.text }.getOrNull() ?: return false
-        val currentText = contentAccessor.read(item).text
+        return restoreFullTextRaw(item, rawText, ClipPrivacyPolicy.isSensitiveDescription(clipDescription))
+    }
+
+    internal fun restoreFullTextRaw(
+        item: Any?,
+        rawText: CharSequence?,
+        sensitiveDescription: Boolean = false,
+    ): Boolean {
+        if (item == null || rawText == null || sensitiveDescription) return false
+        val content = contentAccessor.read(item)
+        if (content.isSensitive) return false
+        val currentText = content.text
         if (rawText.length <= currentText.length) return false
         val dbText = ClipboardTextSafety.safeStorageSlice(rawText)
         if (dbText == currentText) return false
@@ -855,21 +952,32 @@ internal class ClipboardCaptureController internal constructor(
         return ok
     }
 
+    internal val hasHandlerEditorField: Boolean
+        get() = handlerEditorField != null
+
     fun shouldSkipEntityExtraction(item: Any?): Boolean {
         if (item == null) return false
         return contentAccessor.read(item).text.length > ClipboardTextSafety.MAX_ENTITY_EXTRACT_CHARS
     }
 
     companion object {
-        fun from(itemClass: Class<*>, longClipCache: LongClipCache): ClipboardCaptureController? = runCatching {
+        fun from(
+            itemClass: Class<*>,
+            longClipCache: LongClipCache,
+            handlerClass: Class<*>? = null,
+        ): ClipboardCaptureController? = runCatching {
             val setText = itemClass.declaredMethods.single { m ->
                 !Modifier.isStatic(m.modifiers) && m.returnType == Void.TYPE &&
                     m.parameterCount == 1 && m.parameterTypes[0] == String::class.java
             }.apply { isAccessible = true }
+            val handlerEditorField = handlerClass?.declaredFields?.singleOrNull { f ->
+                !Modifier.isStatic(f.modifiers) && f.type == EditorInfo::class.java
+            }?.apply { isAccessible = true }
             ClipboardCaptureController(
                 contentAccessor = ClipContentAccessor.probe(itemClass),
                 setTextMethod = setText,
                 longClipCache = longClipCache,
+                handlerEditorField = handlerEditorField,
             )
         }.getOrNull()
     }
