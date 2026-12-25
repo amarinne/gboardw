@@ -320,6 +320,28 @@ public final class TransparentTelexTest {
         assertMidWord("b", "an", 's', "bs", "an");
         assertMidWord("cà", "after", 's', "cá", "after");
 
+        // Repeating a mark key mid-word undoes the mark and types the key at the caret.
+        assertMidWord("hoá", "ng", 's', "hoas", "ng");
+        assertMidWord("hoà", "ng", 'f', "hoaf", "ng");
+        assertMidWord("cả", "m", 'r', "car", "m");
+        assertMidWord("hoã", "ng", 'x', "hoax", "ng");
+        assertMidWord("hoạ", "ng", 'j', "hoaj", "ng");
+        assertMidWord("HOÁ", "NG", 'S', "HOAS", "NG");
+        assertMidWord("tiế", "ng", 's', "tiês", "ng");
+        assertMidWord("đ", "a", 'd', "dd", "a");
+        assertMidWord("Đ", "A", 'D', "DD", "A");
+        assertMidWord("đ", "ang", 'd', "dd", "ang");
+        assertMidWord("đa", "ng", 'd', "dad", "ng");
+        assertMidWord("thâ", "n", 'a', "thaa", "n");
+        assertMidWord("khuyê", "n", 'e', "khuyee", "n");
+        assertMidWord("cô", "ng", 'o', "coo", "ng");
+        assertMidWord("că", "n", 'w', "caw", "n");
+        assertMidWord("thươ", "ng", 'w', "thuow", "ng");
+        // The mark right of the caret stays: only text left of the caret may change.
+        assertMidWord("b", "án", 's', "bs", "án");
+        assertMidWord("thư", "ơng", 'w', "thưw", "ơng");
+        assertMidWord("ho", "áng", 'z', "hoz", "áng");
+
         // Re-entry at word end.
         assertMidWord("hoà", "", 's', "hoá", "");
         assertMidWord("thuỷ", "", 's', "thuý", "");

@@ -12,6 +12,26 @@ internal object InputPolicy {
 
     fun isNonInsertingControl(code: Int): Boolean = code == 59 || code == 60 || code == 115
 
+    /** Soft-key codes whose payload is text to insert (Unicode key codes plus Gboard's text actions). */
+    private fun isTextCode(code: Int): Boolean =
+        code > 0 || code == -10043 || code == -60001 || code == -10009 || code == -10027
+
+    fun isShortcut(modifiers: Int): Boolean = modifiers and SHORTCUT_META_MASK != 0
+
+    /** The space, punctuation, or symbol text a key action inserts, or null for words, emoji, and controls. */
+    fun separatorText(modifiers: Int, code: Int, payload: Any?): String? {
+        if (isShortcut(modifiers) || !isTextCode(code) || code == 66 || code == 61 || code == 67) return null
+        val text = (payload as? CharSequence)?.toString() ?: return null
+        return text.takeIf { it.isNotEmpty() && it.all { c -> c != '_' && Character.getType(c).toByte() in SEPARATOR_TYPES } }
+    }
+
+    private val SEPARATOR_TYPES = setOf(
+        Character.SPACE_SEPARATOR, Character.CONNECTOR_PUNCTUATION, Character.DASH_PUNCTUATION,
+        Character.START_PUNCTUATION, Character.END_PUNCTUATION, Character.INITIAL_QUOTE_PUNCTUATION,
+        Character.FINAL_QUOTE_PUNCTUATION, Character.OTHER_PUNCTUATION, Character.MATH_SYMBOL,
+        Character.CURRENCY_SYMBOL, Character.MODIFIER_SYMBOL,
+    )
+
     fun isPasswordField(inputType: Int): Boolean {
         val cls = inputType and 15
         val variation = inputType and 0xff0
@@ -66,7 +86,7 @@ internal object InputPolicy {
         if (modifiers and 28672 != 0) return null
         if (code == 67) return '\b'
         if (code == 66 || code == 61) return null
-        if (code <= 0 && code != -10043 && code != -60001 && code != -10009 && code != -10027) return null
+        if (!isTextCode(code)) return null
         val value = payload as? String ?: return null
         if (value.length != 1) return null
         val c = value[0]

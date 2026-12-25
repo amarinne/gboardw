@@ -454,8 +454,17 @@ internal class FastPairSwitcher {
         }
     }
 
-    /** Called when Gboard activates a host LatinIme (or other IME) after a real host switch or field focus. */
-    fun onHostActivated(hostLang: String, currentEntry: Any? = null, hasViEnabled: Boolean = true) {
+    /**
+     * Called when Gboard activates a host LatinIme (or other IME) after a real host switch or field focus.
+     * Returns true when the persisted pair state changed and must be saved.
+     */
+    fun onHostActivated(hostLang: String, currentEntry: Any? = null, hasViEnabled: Boolean = true): Boolean {
+        val saved = toProperties()
+        applyHostActivated(hostLang, currentEntry, hasViEnabled)
+        return toProperties() != saved
+    }
+
+    private fun applyHostActivated(hostLang: String, currentEntry: Any?, hasViEnabled: Boolean) {
         if (hostLang == "en") {
             if (currentEntry != null) {
                 lastEnEntry = currentEntry

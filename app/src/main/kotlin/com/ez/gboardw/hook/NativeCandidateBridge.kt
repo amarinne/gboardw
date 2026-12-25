@@ -130,7 +130,8 @@ internal class NativeCandidateBridge internal constructor(
             resetOwnershipState()
             return
         }
-        if (items.isEmpty()) {
+        // An unknown word has no suggestions, but an active clip still needs its paste pill.
+        if (items.isEmpty() && activeClipLabel == null) {
             val (shouldClear, gen) = synchronized(stateLock) {
                 val clearNeeded = stripShown || isOwningStrip
                 val nextGen = ++publishGen
@@ -142,7 +143,7 @@ internal class NativeCandidateBridge internal constructor(
                 pendingBeforeContext = beforeContext
                 pendingAfterContext = afterContext
                 lastPublishedTexts = emptyList()
-                lastPublishedClipLabel = activeClipLabel
+                lastPublishedClipLabel = null
                 activeByCandidate.clear()
                 isOwningStrip = true
                 clearNeeded to nextGen
@@ -299,7 +300,7 @@ internal class NativeCandidateBridge internal constructor(
         }
         val editor = editorOf(ime) ?: return false
         val items = snapshot.items
-        if (items.isEmpty()) {
+        if (items.isEmpty() && activeClip == null) {
             val stillCurrent = synchronized(stateLock) {
                 if (publishGen != snapshot.gen || !isOwningStrip || pendingIme !== ime) {
                     return isOwningStrip && pendingIme === ime
@@ -339,7 +340,7 @@ internal class NativeCandidateBridge internal constructor(
             val pastePos = built.size
             buildPasteCandidate(activeClip, rank = pastePos, position = pastePos)?.also { built.add(it) }
         } else null
-        if (built.isEmpty()) return false
+        if (built.isEmpty() && items.isNotEmpty()) return false
         val immutableBatch = java.util.Collections.unmodifiableList(built)
         // Monotonic publishGen guard: if a newer publishWord/clear arrived while building this batch,
         // discard it cleanly so stale candidates NEVER overwrite newer activeByCandidate bindings.

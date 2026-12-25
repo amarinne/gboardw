@@ -27,6 +27,8 @@ public final class WordComposer {
             return matchesCaret(expectedConnection, expectedCaret);
         }
         boolean atWordBoundary();
+        /** True when the token left of the caret contains a letter of any script. */
+        boolean afterLetterWord();
         default void beginEvent() {}
         default void endEvent() {}
         default void trimPrefix(int count, String trimmed) {}
@@ -214,6 +216,27 @@ public final class WordComposer {
         }
     }
 
+    /** True when the caret follows a word this composer did not type or adopt. */
+    public boolean isAfterHostWord() {
+        return isCurrent() && !hasHistory() && host.afterLetterWord();
+    }
+
+    /** Writes a separator after a word the host typed. REJECTED leaves the key to the host. */
+    public Result commitAfterHostWord(String separator) {
+        host.beginEvent();
+        try {
+            if (!isAfterHostWord() || host.splitGrapheme()) return Result.REJECTED;
+            Result result = apply(separator, "");
+            if (result == Result.APPLIED) {
+                contextEligible = true;
+                NativeEngine.reset(owner);
+            }
+            return result;
+        } finally {
+            host.endEvent();
+        }
+    }
+
     private boolean typeInEvent(char key, boolean retried) {
         if (!(key >= ' ' && key <= '~') && key != '\b') return finishWord() == Result.FAILED;
         if (bypassToken) {
@@ -370,9 +393,13 @@ public final class WordComposer {
                         String candidate = combined.substring(0, combined.length() - suffixNfc.length());
                         if (!candidate.equals(beforeNfc)) edited = candidate;
                     } else if (!combined.equals(fullNfc + key)) {
+                        // Repeating a mark key undoes it and appends the literal key at the word end
+                        // (hoáng + s -> hoangs). Keep the undo, but insert the key at the caret.
+                        String undone = undoneBefore(combined, suffixNfc, key);
+                        if (undone != null) edited = undone + key;
                         // The full word consumed the Telex key inside the suffix (e.g. ho|ang + s -> hoáng):
                         // never fall back to beforeNfc alone or tone would misplace onto the wrong vowel (hóang).
-                        fullModifiedSuffix = true;
+                        else fullModifiedSuffix = true;
                     }
                 }
             }
@@ -390,6 +417,17 @@ public final class WordComposer {
         Result result = apply(nextBefore, "");
         if (result == Result.APPLIED && nextBefore.isEmpty()) clear();
         return result == Result.APPLIED || result == Result.FAILED;
+    }
+
+    /**
+     * Left part of the word after a mark undo, or null when {@code combined} is not an undo or the
+     * removed mark sits right of the caret (that text must stay unchanged).
+     */
+    private static String undoneBefore(String combined, String suffix, char key) {
+        int end = combined.length() - 1;
+        if (end < suffix.length() || combined.charAt(end) != key) return null;
+        String undone = combined.substring(0, end);
+        return undone.endsWith(suffix) ? undone.substring(0, end - suffix.length()) : null;
     }
 
     private void trimBoundaryHistory() {

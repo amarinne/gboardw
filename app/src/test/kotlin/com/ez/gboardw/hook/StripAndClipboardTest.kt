@@ -617,8 +617,10 @@ class StripAndClipboardTest {
         var appendCalls = 0
         var lastAppended: List<FakeCandidate> = emptyList()
         var onUpdateHook: (() -> Unit)? = null
+        var onUpdateShown: ((Boolean) -> Unit)? = null
         fun textCandidatesUpdated(hasCandidates: Boolean) {
             updateCalls++
+            onUpdateShown?.invoke(hasCandidates)
             onUpdateHook?.invoke()
             if (throwOnUpdate) throw IllegalStateException("simulated host failure")
         }
@@ -755,6 +757,42 @@ class StripAndClipboardTest {
         assertEquals(clip.chipLabel, editor.lastAppended[2].uiData)
         assertEquals(clip, bridge.lookupPasteSelection(editor.lastAppended[2]))
         assertEquals("việt", bridge.lookupSelection(editor.lastAppended[0])?.item?.text)
+    }
+
+    @Test fun unknownWordKeepsTheActivePastePillUntilTheClipGoesAway() {
+        val clip = ActiveClipInfo("hello clip", "", sensitive = false, "📋 hello clip", "hello clip")
+        val bridge = fakeBridge()
+        val editor = FakeEditor()
+        val ime = FakeIme(editor)
+        val shown = ArrayList<Boolean>()
+        editor.onUpdateShown = { shown += it }
+
+        // "xyzq" has no suggestions: the strip stays up with only the paste pill.
+        bridge.publishWord(ime, emptyList(), sourceWord = "xyzq", caretOffset = 4, activeClipLabel = clip.chipLabel)
+        assertEquals(listOf(true), shown)
+        assertTrue(bridge.handleRequestCandidates(ime, maxCount = 6, activeClip = clip, visibleSlots = 3))
+        assertEquals(listOf(clip.chipLabel), editor.lastAppended.map { it.text })
+        assertEquals(clip, bridge.lookupPasteSelection(editor.lastAppended.single()))
+
+        // An identical refresh does not redraw the strip.
+        bridge.publishWord(ime, emptyList(), sourceWord = "xyzq", caretOffset = 4, activeClipLabel = clip.chipLabel)
+        assertEquals(listOf(true), shown)
+
+        // The clip expired: the strip is cleared, and a late request gets nothing.
+        val pill = editor.lastAppended.single()
+        bridge.publishWord(ime, emptyList(), sourceWord = "xyzq", caretOffset = 4)
+        assertEquals(listOf(true, false), shown)
+        assertNull(bridge.lookupPasteSelection(pill))
+        assertTrue(bridge.handleRequestCandidates(ime, maxCount = 6, visibleSlots = 3))
+        assertTrue(editor.lastAppended.isEmpty())
+
+        // The clip can also change between the publish and the host's request.
+        bridge.publishWord(ime, emptyList(), sourceWord = "xyzq", caretOffset = 4, activeClipLabel = clip.chipLabel)
+        assertTrue(bridge.handleRequestCandidates(ime, maxCount = 6, activeClip = null, visibleSlots = 3))
+        assertTrue(editor.lastAppended.isEmpty())
+        bridge.publishWord(ime, emptyList(), sourceWord = "xyzq", caretOffset = 4)
+        assertTrue(bridge.handleRequestCandidates(ime, maxCount = 6, activeClip = clip, visibleSlots = 3))
+        assertEquals(listOf(clip.chipLabel), editor.lastAppended.map { it.text })
     }
 
     @Test fun failedPublishReleasesOwnershipAndAllowsRetryAndBridgeDepthIsThreadLocal() {

@@ -349,6 +349,21 @@ public final class GuardedHost implements WordComposer.Host {
         } catch (RuntimeException | LinkageError error) { return false; }
     }
 
+    public boolean afterLetterWord() {
+        try {
+            Snapshot s = readSnapshot();
+            if (!usable(s)) return false;
+            int from = s.before().length();
+            while (from > 0) {
+                int c = s.before().codePointBefore(from);
+                if (!wordCharacter(c)) return false;
+                if (Character.isLetter(c)) return true;
+                from -= Character.charCount(c);
+            }
+            return false;
+        } catch (RuntimeException | LinkageError error) { return false; }
+    }
+
     private static boolean hasLetter(String word) {
         for (int i = 0; i < word.length(); ) {
             int cp = word.codePointAt(i);

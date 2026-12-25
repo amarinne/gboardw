@@ -234,6 +234,48 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
         }
     }
 
+    /**
+     * Writes a separator after a word that LatinIme(en) typed: text from before a toggle, a long-press
+     * accent, or a glide. LatinIme keeps the touch history of such words, so it would autocorrect them on
+     * this key even after finishComposingText and resetInputContext. Returns true when the key is consumed.
+     */
+    fun commitSeparatorAfterHostWord(event: Any): Boolean {
+        if (closed || depth != 0 || !(isOurs() || maySelect())) return false
+        classify(event)
+        val key = lastKey
+        val text = when {
+            key != null -> key.toString().takeIf { key != '\b' && !WordComposer.isWordKey(key) }
+            (eventKindField.get(event) as Enum<*>).name in PHASE_KINDS -> null
+            else -> (actionsField.get(event) as? Array<*>)?.singleOrNull()?.let {
+                InputPolicy.separatorText(modifiersField.getInt(event), codeField.getInt(it), payloadField.get(it))
+            }
+        } ?: return false
+        return guarded {
+            clearInterestCache()
+            ensureComposer()
+            val result = composer!!.commitAfterHostWord(text)
+            if (result == WordComposer.Result.REJECTED) return@guarded false
+            lastConsumedEvent = event
+            undoRecord = null
+            onBoundaryReset?.invoke()
+            if (result == WordComposer.Result.APPLIED) {
+                executions++
+                if (maySelect()) select()
+            }
+            onStateChange?.invoke()
+            true
+        }
+    }
+
+    /** True for Enter right after a word the Telex composer does not own. */
+    fun isEnterAfterHostWord(event: Any): Boolean {
+        if (closed || depth != 0 || !(isOurs() || maySelect()) || !isPress(event)) return false
+        val action = (actionsField.get(event) as? Array<*>)?.singleOrNull() ?: return false
+        if (codeField.getInt(action) != KEYCODE_ENTER || InputPolicy.isShortcut(modifiersField.getInt(event))) return false
+        ensureComposer()
+        return composer!!.isAfterHostWord()
+    }
+
     fun overrideAccept(event: Any): Boolean? {
         val decision = classify(event)
         return when {
@@ -474,6 +516,10 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     }
 
     companion object {
+        private const val KEYCODE_ENTER = 66
+        /** Touch phases that never insert text themselves. */
+        private val PHASE_KINDS = setOf("DOWN", "UP", "ON_FOCUS")
+
         private fun isWordBoundaryToken(text: String, end: Int): Boolean {
             var tokenStart = end
             while (tokenStart > 0) {

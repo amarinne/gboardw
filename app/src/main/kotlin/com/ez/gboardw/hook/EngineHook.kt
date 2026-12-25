@@ -102,8 +102,7 @@ class EngineHook : XposedModule() {
     private var switchAccelerator: SwitchAccelerator? = null
     private val fastPair = FastPairSwitcher()
     private var spacebarController: SpacebarLabelController? = null
-    @Volatile private var pendingSwitchLocale: Locale? = null
-    @Volatile private var prevSwitchLocale: Locale? = null
+    private val hostSwitch = HostSwitchScope()
     private var lastCommittedWord = ""
     private var stripSyncGen = 0L
     private var toggleGen = 0L
@@ -255,7 +254,7 @@ class EngineHook : XposedModule() {
 
     private fun isVirtualViOrPending(): Boolean =
         isVirtualViActive() || (enabled && fastPair.pendingVirtualViOnEnActivate == true &&
-            (lastLanguage == "en" || pendingSwitchLocale?.language?.equals("en", ignoreCase = true) == true))
+            (lastLanguage == "en" || hostSwitch.next?.language?.equals("en", ignoreCase = true) == true))
 
     private fun liveEditorInfo(): EditorInfo? =
         currentEditorInfo ?: activeEditorInfo ?: runCatching { imsRef?.get()?.currentInputEditorInfo }.getOrNull()
@@ -517,12 +516,9 @@ class EngineHook : XposedModule() {
         if (controller == null || !controller.canTriggerPaste(expectedClip, currentField)) {
             return
         }
-        val active = session
-        if (active != null) {
-            runCatching { active.beforeExternalPaste() }
-        } else {
-            runCatching { imsRef?.get()?.currentInputConnection?.finishComposingText() }
-        }
+        runCatching { session?.beforeExternalPaste() }
+        // LatinIme(en) may still compose a glided or long-press word; a commit would replace it.
+        runCatching { imsRef?.get()?.currentInputConnection?.finishComposingText() }
         nativeCandidates?.clearPasteCandidates()
         if (nativeCandidates?.isOwningStrip == true) {
             nativeCandidates?.clear(ime)
@@ -985,18 +981,16 @@ class EngineHook : XposedModule() {
                         currentEditorInfo = editor
                         lastLanguage = lang
                         lastIme = imeId
-                        pendingSwitchLocale = null
+                        hostSwitch.clearNext()
                         cancelDeferredToggle()
                         lastCommittedWord = ""
                         autoPaste?.activeClipInfo(editor)
                         val prevVirtualVi = fastPair.virtualViMode
-                        val prevLastPair = fastPair.lastPairWasVi
                         val hasViEnabled = languageSwitcher?.let { sw ->
                             val opts = sw.listOptions()
                             opts.isEmpty() || opts.any { it.langTag == "vi" }
                         } ?: true
-                        fastPair.onHostActivated(lang, languageSwitcher?.currentEntry(), hasViEnabled = hasViEnabled)
-                        if (fastPair.virtualViMode != prevVirtualVi || fastPair.lastPairWasVi != prevLastPair) {
+                        if (fastPair.onHostActivated(lang, languageSwitcher?.currentEntry(), hasViEnabled = hasViEnabled)) {
                             persistPairStateAsync()
                         }
                         if (lang != "vi") {
@@ -1058,6 +1052,14 @@ class EngineHook : XposedModule() {
                                 }
                             }
                             handled = current.beforeHostHandle(event)
+                            if (!handled && isVirtualViActive()) {
+                                handled = current.commitSeparatorAfterHostWord(event)
+                                if (!handled && current.isEnterAfterHostWord(event)) {
+                                    // Skip LatinIme so Gboard sends Enter without autocorrecting the word.
+                                    imsRef?.get()?.currentInputConnection?.finishComposingText()
+                                    return@intercept false
+                                }
+                            }
                         }
                     }.onFailure { failSession(it) }
                 }
@@ -1181,37 +1183,25 @@ class EngineHook : XposedModule() {
                 if (setCurrent != null) {
                     hooks += hook(setCurrent).intercept { chain ->
                         val target = chain.args.getOrNull(0)
-                        val prevLangBeforeSwitch = lastLanguage
-                        prevSwitchLocale = if (prevLangBeforeSwitch.isNotEmpty()) {
-                            Locale.forLanguageTag(prevLangBeforeSwitch)
-                        } else null
+                        val previousLocale = lastLanguage.takeIf { it.isNotEmpty() }?.let { Locale.forLanguageTag(it) }
                         val targetLocale = target?.let { languageSwitcher?.localeOf(it) }
-                        if (targetLocale != null) {
-                            pendingSwitchLocale = targetLocale
-                            val targetLang = targetLocale.language.lowercase(Locale.ROOT)
-                            if (targetLang != "vi") {
-                                switchAccelerator?.cancelPendingViDecoderReset()
-                            }
+                        val targetLang = targetLocale?.language?.lowercase(Locale.ROOT).orEmpty()
+                        if (targetLocale != null && targetLang != "vi") {
+                            switchAccelerator?.cancelPendingViDecoderReset()
                         }
-                        val result = try {
-                            chain.proceed()
-                        } finally {
-                            prevSwitchLocale = null
-                        }
-                        if (targetLocale != null) {
-                            val targetLang = targetLocale.language.lowercase(Locale.ROOT)
+                        hostSwitch.run(previousLocale, targetLocale, proceed = { chain.proceed() }) {
                             // Non-Latin IMEs (JA, KO, ZH, AR, ...) do not fire LatinIme.activate():
                             // update tracking AFTER chain.proceed() so softKeyboardViewClear compares
                             // the true previous locale vs next locale (preserving the LTR <-> RTL guard).
                             if (targetLang.isNotEmpty() && targetLang != "en" && targetLang != "vi") {
                                 lastLanguage = targetLang
                                 lastIme = ""
-                                pendingSwitchLocale = null
-                                fastPair.onHostActivated(targetLang, target)
+                                hostSwitch.clearNext()
+                                // The host may be killed before another toggle, so save the cleared mode now.
+                                if (fastPair.onHostActivated(targetLang, target)) persistPairStateAsync()
                                 mainHandler?.post { stripBar?.clearLanguageLoading() }
                             }
                         }
-                        result
                     }
                 }
             }
@@ -1223,9 +1213,9 @@ class EngineHook : XposedModule() {
                         val manager = chain.thisObject
                         val clearHolders = (chain.args.getOrNull(0) as? Boolean) ?: true
                         if (manager != null) {
-                            val prevLocale = prevSwitchLocale
+                            val prevLocale = hostSwitch.previous
                                 ?: lastLanguage.takeIf { it.isNotEmpty() }?.let { Locale.forLanguageTag(it) }
-                            val nextLocale = pendingSwitchLocale ?: languageSwitcher?.currentLocale()
+                            val nextLocale = hostSwitch.next ?: languageSwitcher?.currentLocale()
                             accel.preserveViewPool(clearHolders, prevLocale, nextLocale, manager) {
                                 chain.proceed()
                             }

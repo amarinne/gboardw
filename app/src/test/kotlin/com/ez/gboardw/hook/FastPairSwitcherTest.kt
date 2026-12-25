@@ -241,4 +241,24 @@ class FastPairSwitcherTest {
         assertFalse(afterRestart.lastPairWasVi)
         assertEquals("en", afterRestart.effectiveLanguage("en"))
     }
+
+    @Test
+    fun stockSwitchToAnotherLanguageReportsThatVirtualViMustBeSavedAsOff() {
+        val stateFile = temp.newFile("stock_switch.properties")
+        val live = FastPairSwitcher()
+        live.onHostActivated("en")
+        live.onGlobeShortTap(enabled = true, hostLang = "en", options = sixLanguages)
+        live.saveToFile(stateFile)
+
+        // Stock Gboard (not our popup) switches to Japanese: the saved mode must follow.
+        assertTrue(live.onHostActivated("ja", "entry-ja"))
+        live.saveToFile(stateFile)
+        val afterRestart = FastPairSwitcher().apply { loadFromFile(stateFile) }
+        assertFalse(afterRestart.virtualViMode)
+        assertTrue(afterRestart.lastPairWasVi)
+
+        // Nothing changed, so nothing needs saving.
+        assertFalse(live.onHostActivated("ja", "entry-ja"))
+        assertFalse(live.onHostActivated("ko", "entry-ko"))
+    }
 }

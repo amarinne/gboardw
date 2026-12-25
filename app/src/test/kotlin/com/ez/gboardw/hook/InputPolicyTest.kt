@@ -49,4 +49,11 @@ class InputPolicyTest {
         assertNull(InputPolicy.key(false,0,listOf(66 to " ")))
         assertNull(InputPolicy.key(false,0,listOf(61 to "\t")))
     }
+    @Test fun separatorTextCoversPunctuationInEveryScriptButNotWordsEmojiOrControls() {
+        for (text in listOf(" ", ".", "…", "“", "–", "₫", "+", "?!")) assertEquals(text, InputPolicy.separatorText(0, -10027, text))
+        for (text in listOf("é", "1", "_", "🙂", "www.", "")) assertNull(text, InputPolicy.separatorText(0, 29, text))
+        assertNull(InputPolicy.separatorText(0, -10001, "/"))   // keyboard switch
+        assertNull(InputPolicy.separatorText(4096, 55, ","))    // Ctrl+comma
+        assertNull(InputPolicy.separatorText(0, 66, " "))
+    }
 }
