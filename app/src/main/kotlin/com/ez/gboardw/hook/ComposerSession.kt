@@ -271,7 +271,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     fun isEnterAfterHostWord(event: Any): Boolean {
         if (closed || depth != 0 || !(isOurs() || maySelect()) || !isPress(event)) return false
         val action = (actionsField.get(event) as? Array<*>)?.singleOrNull() ?: return false
-        if (codeField.getInt(action) != KEYCODE_ENTER || InputPolicy.isShortcut(modifiersField.getInt(event))) return false
+        if (codeField.getInt(action) !in ENTER_CODES || InputPolicy.isShortcut(modifiersField.getInt(event))) return false
         ensureComposer()
         return composer!!.isAfterHostWord()
     }
@@ -516,7 +516,8 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     }
 
     companion object {
-        private const val KEYCODE_ENTER = 66
+        /** KEYCODE_ENTER and KEYCODE_NUMPAD_ENTER. */
+        private val ENTER_CODES = setOf(66, 160)
         /** Touch phases that never insert text themselves. */
         private val PHASE_KINDS = setOf("DOWN", "UP", "ON_FOCUS")
 

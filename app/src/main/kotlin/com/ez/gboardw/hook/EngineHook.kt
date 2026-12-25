@@ -1057,6 +1057,8 @@ class EngineHook : XposedModule() {
                                 if (!handled && current.isEnterAfterHostWord(event)) {
                                     // Skip LatinIme so Gboard sends Enter without autocorrecting the word.
                                     imsRef?.get()?.currentInputConnection?.finishComposingText()
+                                    lastCommittedWord = ""
+                                    scheduleDeferredStripSync(refreshBefore = true)
                                     return@intercept false
                                 }
                             }

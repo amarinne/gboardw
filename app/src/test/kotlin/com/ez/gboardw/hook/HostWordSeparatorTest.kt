@@ -65,10 +65,12 @@ class HostWordSeparatorTest {
             k.press(separator, if (separator == " ") 62 else -10027)
             assertEquals("wrold$separator", k.editor.text)
         }
-        val k = Keyboard()
-        k.english("wrold")
-        k.press(null, 66)
-        assertEquals("wrold\n", k.editor.text)
+        for (enter in listOf(66, 160)) {
+            val k = Keyboard()
+            k.english("wrold")
+            k.press(null, enter)
+            assertEquals("wrold\n", k.editor.text)
+        }
     }
 
     @Test fun swipeDownSymbolAfterAnEnglishWordDoesNotCorrectIt() {
