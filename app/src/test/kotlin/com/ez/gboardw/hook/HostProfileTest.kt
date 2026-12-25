@@ -115,4 +115,12 @@ class HostProfileTest {
         assertEquals("vi_telex",HostProfile.imeId(def("ImeDef{stringId=vi_telex, language=vi}")))
         for(s in listOf("ImeDef{language=vi}","ImeDef{stringId=a, stringId=b}","ImeDef{stringId=}")) assertTrue(runCatching { HostProfile.imeId(def(s)) }.isFailure)
     }
+    @Test fun rolesHashChangesWhenOptionalRolesChange() {
+        val base = HostProfile.rolesHashFor(HostProfile.roles, HostProfile.optionalRoles)
+        assertEquals(base, HostProfile.rolesHash)
+        val withExtraOptional = HostProfile.rolesHashFor(HostProfile.roles, HostProfile.optionalRoles + "futureHook")
+        assertNotEquals(base, withExtraOptional)
+        val withoutOptional = HostProfile.rolesHashFor(HostProfile.roles, HostProfile.optionalRoles - "spacebarUpdate")
+        assertNotEquals(base, withoutOptional)
+    }
 }

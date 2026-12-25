@@ -116,7 +116,11 @@ val buildVikeyNative by tasks.registering(Exec::class) {
         nativeOutput.get().asFile,
         vnTablesGenDir.get().asFile)
 }
-tasks.named("preBuild").configure { dependsOn(buildVikeyNative) }
+tasks.matching {
+    it.name.startsWith("merge") && it.name.endsWith("JniLibFolders")
+}.configureEach {
+    dependsOn(buildVikeyNative)
+}
 tasks.matching { it.name == "validateSigningRelease" }.configureEach {
     doFirst { check(keystoreFile.isFile) { "Release builds require the original GboardW keystore.properties" } }
 }

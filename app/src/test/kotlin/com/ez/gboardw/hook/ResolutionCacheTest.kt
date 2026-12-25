@@ -77,4 +77,14 @@ class ResolutionCacheTest {
         assertEquals("anchor_candidates",cache.read()!!.reason)
         assertEquals(2,cache.read()!!.candidates)
     }
+    @Test fun atomicPropertiesCreatesParentsAndLeavesNoTempFile() {
+        val dir = temporary.newFolder()
+        val nested = dir.resolve("sub/dir/config.properties")
+        val props = java.util.Properties().apply { setProperty("enabled", "true") }
+        atomicProperties(nested, props)
+        assertTrue(nested.isFile)
+        assertFalse(nested.parentFile!!.resolve(nested.name + ".new").exists())
+        val loaded = java.util.Properties().apply { nested.inputStream().use { load(it) } }
+        assertEquals("true", loaded.getProperty("enabled"))
+    }
 }

@@ -2,6 +2,7 @@ package com.ez.gboardw.hook
 
 import com.ez.gboardw.engine.NativeEngine
 import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -79,12 +80,11 @@ internal class VietnamesePredictor(private val storageFile: File? = null) {
     fun recordPair(prevWord: String, word: String) {
         val prev = prevWord.trim().lowercase(VI_LOCALE)
         val next = word.trim().lowercase(VI_LOCALE)
-        if (prev.length !in 1..20 || next.length !in 1..20) return
-        if (!prev.any(Char::isLetter) || !next.any(Char::isLetter)) return
+        if (!isValidWord(prev) || !isValidWord(next)) return
         var shouldPersist = false
         synchronized(userBigrams) {
             val map = userBigrams.getOrPut(prev) { LinkedHashMap() }
-            map[next] = (map[next] ?: 0) + 1
+            map[next] = addCountSaturated(map[next] ?: 0, 1)
             if (map.size > MAX_NEXT_PER_WORD) {
                 val weakest = map.entries.minByOrNull { it.value }?.key
                 if (weakest != null) map.remove(weakest)
@@ -228,11 +228,13 @@ internal class VietnamesePredictor(private val storageFile: File? = null) {
             runCatching {
                 file.bufferedReader().useLines { lines ->
                     lines.forEach { line ->
-                        val parts = line.split('	')
+                        val parts = line.split('\t')
                         if (parts.size == 3) {
+                            val prev = parts[0].trim().lowercase(VI_LOCALE)
+                            val next = parts[1].trim().lowercase(VI_LOCALE)
                             val count = parts[2].toIntOrNull() ?: return@forEach
-                            if (count > 0) {
-                                loadedEntries.add(Triple(parts[0], parts[1], count))
+                            if (count > 0 && isValidWord(prev) && isValidWord(next)) {
+                                loadedEntries.add(Triple(prev, next, count.coerceAtMost(MAX_PAIR_COUNT)))
                             }
                         }
                     }
@@ -242,7 +244,7 @@ internal class VietnamesePredictor(private val storageFile: File? = null) {
                 synchronized(userBigrams) {
                     for ((prev, next, count) in loadedEntries) {
                         val map = userBigrams.getOrPut(prev) { LinkedHashMap() }
-                        map[next] = (map[next] ?: 0) + count
+                        map[next] = addCountSaturated(map[next] ?: 0, count)
                         if (map.size > MAX_NEXT_PER_WORD) {
                             val weakest = map.entries.minByOrNull { it.value }?.key
                             if (weakest != null) map.remove(weakest)
@@ -272,17 +274,23 @@ internal class VietnamesePredictor(private val storageFile: File? = null) {
     private fun writeSnapshot(lines: List<String>) {
         val file = storageFile ?: return
         runCatching {
-            file.parentFile?.mkdirs()
-            val temp = File(file.parentFile, file.name + ".new")
-            temp.bufferedWriter().use { out ->
-                lines.forEach { line ->
-                    out.write(line)
-                    out.newLine()
+            val parent = file.absoluteFile.parentFile!!
+            parent.mkdirs()
+            val temp = File(parent, file.name + ".new")
+            try {
+                FileOutputStream(temp).use { fos ->
+                    val out = fos.bufferedWriter(Charsets.UTF_8)
+                    lines.forEach { line ->
+                        out.write(line)
+                        out.newLine()
+                    }
+                    out.flush()
+                    fos.fd.sync()
                 }
-            }
-            if (!temp.renameTo(file)) {
-                temp.copyTo(file, overwrite = true)
-                temp.delete()
+                atomicReplace(temp, file)
+            } catch (error: Throwable) {
+                runCatching { temp.delete() }
+                throw error
             }
         }
     }
@@ -291,6 +299,17 @@ internal class VietnamesePredictor(private val storageFile: File? = null) {
         private val VI_LOCALE = Locale.forLanguageTag("vi")
         internal const val MAX_USER_KEYS = 400
         private const val MAX_NEXT_PER_WORD = 8
+        internal const val MAX_PAIR_COUNT = 1_000_000
+
+        private fun isValidWord(word: String): Boolean =
+            word.length in 1..20 &&
+                word.any(Char::isLetter) &&
+                word.none { it == '\t' || it == '\n' || it == '\r' }
+
+        private fun addCountSaturated(current: Int, delta: Int): Int {
+            val sum = current.toLong() + delta.toLong()
+            return sum.coerceIn(1L, MAX_PAIR_COUNT.toLong()).toInt()
+        }
 
         private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "GboardWBigramIO").apply {

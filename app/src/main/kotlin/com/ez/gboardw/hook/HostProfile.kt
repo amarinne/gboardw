@@ -22,7 +22,10 @@ internal object HostProfile {
         "subtypeSwitch", "softKeyboardViewClear", "delightResetDecoder",
         "spacebarUpdate",
     )
-    val rolesHash: String by lazy { sha256(roles.sorted().joinToString(",").toByteArray()) }
+    internal fun rolesHashFor(required: Set<String>, optional: Set<String>): String =
+        sha256((required.sorted() + listOf("|") + optional.sorted()).joinToString(",").toByteArray())
+
+    val rolesHash: String by lazy { rolesHashFor(roles, optionalRoles) }
     private val IME_ID_REGEX = Regex("(?:[,{]\\s*)stringId=([^,}]+)")
 
     fun preflight(descriptors: Map<String,String>, loader: ClassLoader): Access {

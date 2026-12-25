@@ -2,6 +2,7 @@ package com.ez.gboardw.hook
 
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -19,9 +20,23 @@ internal fun fileSha256(file: File): String {
     return digest.digest().joinToString("") { "%02x".format(it) }
 }
 
+internal fun atomicReplace(temp: File, target: File) {
+    try {
+        Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } catch (_: AtomicMoveNotSupportedException) {
+        Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
 internal fun atomicProperties(file: File, properties: Properties) {
-    file.parentFile!!.mkdirs()
-    val temp = File(file.parentFile, file.name + ".new")
-    FileOutputStream(temp).use { properties.store(it, null); it.fd.sync() }
-    Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    val parent = file.absoluteFile.parentFile!!
+    parent.mkdirs()
+    val temp = File(parent, file.name + ".new")
+    try {
+        FileOutputStream(temp).use { properties.store(it, null); it.fd.sync() }
+        atomicReplace(temp, file)
+    } catch (error: Throwable) {
+        runCatching { temp.delete() }
+        throw error
+    }
 }

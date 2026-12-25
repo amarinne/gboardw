@@ -140,31 +140,53 @@ internal class ClipContentAccessor(
             var itemTypeField: Field? = null
             var isSensitiveField: Field? = null
             if (probeCtor != null) {
-                val sampleContent = runCatching {
+                fun instantiate(trueBoolParamIdx: Int): Any? = runCatching {
                     val args: Array<Any?> = Array(probeCtor.parameterCount) { idx ->
                         when (probeCtor.parameterTypes[idx]) {
                             String::class.java -> "__GWC${idx}__"
                             Int::class.javaPrimitiveType -> 7300 + idx
                             Long::class.javaPrimitiveType -> 0L
-                            Boolean::class.javaPrimitiveType -> true
+                            Boolean::class.javaPrimitiveType -> (idx == trueBoolParamIdx)
                             else -> null
                         }
                     }
                     probeCtor.newInstance(*args)
                 }.getOrNull()
-                if (sampleContent != null) {
-                    val contentStr = sampleContent.toString()
+
+                val boolParamIndices = probeCtor.parameterTypes.indices.filter {
+                    probeCtor.parameterTypes[it] == Boolean::class.javaPrimitiveType
+                }
+                val baseProbe = instantiate(if (boolParamIndices.size == 1) boolParamIndices[0] else -1)
+                if (baseProbe != null) {
+                    val contentStr = baseProbe.toString()
                     val textMarker = TEXT_MARKER_REGEX.find(contentStr)?.groupValues?.get(1)
                     val uriMarker = URI_MARKER_REGEX.find(contentStr)?.groupValues?.get(1)
                     val itemTypeMarker = ITEM_TYPE_MARKER_REGEX.find(contentStr)?.groupValues?.get(1)?.toIntOrNull()
-                    textField = strFields.firstOrNull { runCatching { it.get(sampleContent) == textMarker }.getOrDefault(false) }
-                    uriField = strFields.firstOrNull { runCatching { it.get(sampleContent) == uriMarker }.getOrDefault(false) }
+                    textField = strFields.firstOrNull { runCatching { it.get(baseProbe) == textMarker }.getOrDefault(false) }
+                    uriField = strFields.firstOrNull { runCatching { it.get(baseProbe) == uriMarker }.getOrDefault(false) }
                     itemTypeField = if (itemTypeMarker != null) {
-                        intFields.firstOrNull { runCatching { it.getInt(sampleContent) == itemTypeMarker }.getOrDefault(false) }
+                        intFields.firstOrNull { runCatching { it.getInt(baseProbe) == itemTypeMarker }.getOrDefault(false) }
                     } else null
-                    if (contentStr.contains("isSensitive=true")) {
-                        isSensitiveField = boolFields.singleOrNull {
-                            runCatching { it.getBoolean(sampleContent) }.getOrDefault(false)
+                    if (boolParamIndices.size == 1) {
+                        if (contentStr.contains("isSensitive=true")) {
+                            isSensitiveField = boolFields.singleOrNull {
+                                runCatching { it.getBoolean(baseProbe) }.getOrDefault(false)
+                            }
+                        }
+                    } else if (boolParamIndices.size > 1) {
+                        // Probe each boolean constructor parameter independently so additional
+                        // boolean fields never defeat singleOrNull discovery of isSensitive.
+                        for (boolParamIdx in boolParamIndices) {
+                            val probe = instantiate(boolParamIdx) ?: continue
+                            if (probe.toString().contains("isSensitive=true")) {
+                                val candidate = boolFields.singleOrNull {
+                                    runCatching { it.getBoolean(probe) }.getOrDefault(false)
+                                }
+                                if (candidate != null) {
+                                    isSensitiveField = candidate
+                                    break
+                                }
+                            }
                         }
                     }
                 }
@@ -276,7 +298,7 @@ internal class AutoPasteController internal constructor(
      */
     fun canTriggerPaste(expectedClip: ActiveClipInfo?, currentFieldToken: Any? = null): Boolean {
         if (expectedClip != null && expectedClip.fieldToken != null &&
-            currentFieldToken != null && expectedClip.fieldToken !== currentFieldToken) {
+            expectedClip.fieldToken !== currentFieldToken) {
             return false
         }
         val helper = activeHelperRef?.get() ?: return false
@@ -305,7 +327,7 @@ internal class AutoPasteController internal constructor(
         currentFieldToken: Any? = null,
     ): PasteOutcome {
         if (expectedClip != null && expectedClip.fieldToken != null &&
-            currentFieldToken != null && expectedClip.fieldToken !== currentFieldToken) {
+            expectedClip.fieldToken !== currentFieldToken) {
             return PasteOutcome.NONE
         }
         val helper = activeHelperRef?.get() ?: return PasteOutcome.NONE
@@ -775,11 +797,15 @@ internal object ClipboardTextSafety {
         isStillActive: () -> Boolean = { true },
         clockNanos: () -> Long = System::nanoTime,
     ): Boolean {
-        if (ic == null || !isStillActive()) return false
-        if (text.length <= maxChunkChars) return ic.commitText(text, 1)
+        if (ic == null || !runCatching { isStillActive() }.getOrDefault(false)) return false
+        if (text.length <= maxChunkChars) {
+            return runCatching { ic.commitText(text, 1) }.getOrDefault(false)
+        }
         if (asyncExecutor != null && syncBarrierChars > 0 && text.length > syncBarrierChars) {
             asyncExecutor.execute {
-                commitTextChunkedSync(ic, text, maxChunkChars, syncBarrierChars, isStillActive, clockNanos)
+                runCatching {
+                    commitTextChunkedSync(ic, text, maxChunkChars, syncBarrierChars, isStillActive, clockNanos)
+                }
             }
             return true
         }
@@ -816,6 +842,8 @@ internal object ClipboardTextSafety {
                 }
             }
             true
+        } catch (_: Throwable) {
+            false
         } finally {
             if (inBatch) runCatching { ic.endBatchEdit() }
         }
@@ -831,7 +859,7 @@ internal object ClipboardTextSafety {
         for (attempt in 0 until MAX_BARRIER_RETRIES) {
             if (!isStillActive()) return false
             val startNs = clockNanos()
-            runCatching { ic.getCursorCapsMode(0) }
+            if (runCatching { ic.getCursorCapsMode(0) }.isFailure) return false
             if (!isStillActive()) return false
             val elapsedMs = (clockNanos() - startNs) / 1_000_000L
             if (elapsedMs < BARRIER_TIMEOUT_THRESHOLD_MS) return true
@@ -930,7 +958,9 @@ internal class ClipboardCaptureController internal constructor(
     ): Boolean {
         if (item == null || clipData == null || clipData.itemCount <= 0) return false
         val rawText = runCatching { clipData.getItemAt(0)?.text }.getOrNull() ?: return false
-        return restoreFullTextRaw(item, rawText, ClipPrivacyPolicy.isSensitiveDescription(clipDescription))
+        val sensitive = ClipPrivacyPolicy.isSensitiveDescription(clipDescription) ||
+            ClipPrivacyPolicy.isSensitiveDescription(runCatching { clipData.description }.getOrNull())
+        return restoreFullTextRaw(item, rawText, sensitive)
     }
 
     internal fun restoreFullTextRaw(
@@ -1032,7 +1062,8 @@ internal class ClipboardPasteRewriter internal constructor(
         val access = accessFor(payload.javaClass, payload) ?: return false
         val forward = access.forwardField.getBoolean(payload)
         val existingText = access.newTextField.get(payload) as? CharSequence ?: ""
-        val targetText: CharSequence = if (resolvedText != null && resolvedText.length > existingText.length) {
+        val targetText: CharSequence = if (resolvedText != null && existingText.isNotEmpty() &&
+            resolvedText.length > existingText.length && resolvedText.startsWith(existingText)) {
             resolvedText
         } else {
             existingText

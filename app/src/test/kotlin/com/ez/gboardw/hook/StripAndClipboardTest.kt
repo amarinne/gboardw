@@ -1177,4 +1177,158 @@ class StripAndClipboardTest {
         assertEquals(2, commitCount)
         assertEquals("end", abortOps.last())
     }
+
+    @Suppress("unused")
+    private class FakeMultiBoolClipContent(
+        @JvmField val text: String,
+        @JvmField val htmlText: String,
+        @JvmField val itemType: Int,
+        @JvmField val uri: String,
+        @JvmField val isPinned: Boolean,
+        @JvmField val isSensitive: Boolean,
+        @JvmField val isAutoCopied: Boolean,
+    ) {
+        override fun toString(): String =
+            "mb[text=$text, htmlText=$htmlText, itemType=$itemType, uri=$uri, isPinned=$isPinned, isSensitive=$isSensitive, isAutoCopied=$isAutoCopied]"
+    }
+
+    @Suppress("unused")
+    private class FakeMultiBoolClipItem(@JvmField val content: FakeMultiBoolClipContent)
+
+    @Test fun clipContentAccessorDetectsIsSensitiveEvenWithMultipleBooleanFields() {
+        val accessor = ClipContentAccessor.probe(FakeMultiBoolClipItem::class.java)
+        val secret = FakeMultiBoolClipItem(
+            FakeMultiBoolClipContent("otp-999999", "", 0, "", isPinned = false, isSensitive = true, isAutoCopied = false)
+        )
+        val pinned = FakeMultiBoolClipItem(
+            FakeMultiBoolClipContent("note", "", 1, "", isPinned = true, isSensitive = false, isAutoCopied = true)
+        )
+        val readSecret = accessor.read(secret)
+        assertEquals("otp-999999", readSecret.text)
+        assertTrue("Must detect isSensitive=true even with multiple boolean fields", readSecret.isSensitive)
+
+        val readPinned = accessor.read(pinned)
+        assertEquals("note", readPinned.text)
+        assertFalse("Other true boolean fields must not be mistaken for isSensitive", readPinned.isSensitive)
+    }
+
+    @Test fun chunkedPasteHandlesRemoteExceptionsAndAbortsOnThrowingBarrier() {
+        fun makeThrowingIc(
+            ops: MutableList<String>,
+            failOnCommit: Boolean = false,
+            failOnBarrier: Boolean = false,
+        ): android.view.inputmethod.InputConnection = java.lang.reflect.Proxy.newProxyInstance(
+            android.view.inputmethod.InputConnection::class.java.classLoader,
+            arrayOf(android.view.inputmethod.InputConnection::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "beginBatchEdit" -> { ops.add("begin"); true }
+                "endBatchEdit" -> { ops.add("end"); true }
+                "commitText" -> {
+                    ops.add("commit")
+                    if (failOnCommit) throw IllegalStateException("remote binder dead")
+                    true
+                }
+                "getCursorCapsMode" -> {
+                    ops.add("sync")
+                    if (failOnBarrier) throw IllegalStateException("remote binder dead")
+                    0
+                }
+                else -> false
+            }
+        } as android.view.inputmethod.InputConnection
+
+        val huge = "A".repeat(ClipboardTextSafety.SYNC_BARRIER_CHARS + ClipboardTextSafety.PASTE_CHUNK_CHARS)
+
+        // Throwing commitText must return false, close open batch edit, and never crash async worker.
+        val commitOps = ArrayList<String>()
+        var uncaught: Throwable? = null
+        val safeExec = java.util.concurrent.Executor { r ->
+            try { r.run() } catch (t: Throwable) { uncaught = t }
+        }
+        assertTrue(ClipboardTextSafety.commitTextChunked(
+            makeThrowingIc(commitOps, failOnCommit = true),
+            huge,
+            asyncExecutor = safeExec,
+        ))
+        assertNull("Background paste worker must never propagate uncaught exception", uncaught)
+        assertEquals("end", commitOps.last())
+
+        // Throwing getCursorCapsMode barrier must abort instead of treating 0ms throw as drained.
+        val barrierOps = ArrayList<String>()
+        assertFalse(ClipboardTextSafety.commitTextChunked(
+            makeThrowingIc(barrierOps, failOnBarrier = true),
+            huge,
+            clockNanos = { 0L },
+        ))
+        assertEquals("sync", barrierOps.last())
+        assertTrue("Must stop after first window when barrier throws", barrierOps.count { it == "begin" } == 1)
+    }
+
+    @Test fun clipboardPasteRewriterDoesNotOverwriteEmptyOrUnrelatedEventsWithResolvedText() {
+        val rewriter = ClipboardPasteRewriter(
+            actionsField = FakeKeyEvent::class.java.getDeclaredField("actions").apply { isAccessible = true },
+            codeField = FakeKeyAction::class.java.getDeclaredField("code").apply { isAccessible = true },
+            payloadField = FakeKeyAction::class.java.getDeclaredField("payload").apply { isAccessible = true },
+            intentionField = FakeKeyAction::class.java.getDeclaredField("intention").apply { isAccessible = true },
+            actionCtor = FakeKeyAction::class.java.declaredConstructors.single().apply { isAccessible = true },
+        )
+        val full = "X".repeat(600) + "_TAIL"
+
+        // Empty replace event (already forwardToDecoder=false) must NOT be replaced with full long clip.
+        val emptyInfo = FakeReplaceTextInfo(1, 0, "", false, FakeReplaceReason.REPLACE_CLIPBOARD_PASTE, false, false)
+        val emptyEvent = FakeKeyEvent(arrayOf(FakeKeyAction(-10141, FakeIntention.COMMIT, emptyInfo, Int.MAX_VALUE)))
+        assertFalse(rewriter.rewriteEvent(emptyEvent, full))
+        assertEquals("", (emptyEvent.actions[0].payload as FakeReplaceTextInfo).newText)
+
+        // Unrelated shorter text with forwardToDecoder=true clears forwardToDecoder but preserves its own text.
+        val otherInfo = FakeReplaceTextInfo(0, 0, "other", true, FakeReplaceReason.REPLACE_CLIPBOARD_PASTE, false, false)
+        val otherEvent = FakeKeyEvent(arrayOf(FakeKeyAction(-10141, FakeIntention.COMMIT, otherInfo, Int.MAX_VALUE)))
+        assertTrue(rewriter.rewriteEvent(otherEvent, full))
+        val rewrittenOther = otherEvent.actions[0].payload as FakeReplaceTextInfo
+        assertFalse(rewrittenOther.forwardToDecoder)
+        assertEquals("other", rewrittenOther.newText)
+    }
+
+    @Test fun autoPasteRejectsFieldBoundChipAfterFieldCloses() {
+        val dismissMethod = FakeAutoPasteHelper::class.java.getDeclaredMethod("dismiss", Int::class.javaPrimitiveType)
+        val controller = AutoPasteController.from(FakeAutoPasteHelper::class.java, dismissMethod)!!
+        val helper = FakeAutoPasteHelper()
+        controller.trackHelper(helper)
+
+        val field1 = Any()
+        val clip = controller.activeClipInfo(fieldToken = field1)!!
+        assertTrue(controller.canTriggerPaste(clip, currentFieldToken = field1))
+        assertFalse("Closed field (null token) must reject field-bound clip", controller.canTriggerPaste(clip, currentFieldToken = null))
+        assertEquals(PasteOutcome.NONE, controller.triggerPaste(null, expectedClip = clip, currentFieldToken = null))
+    }
+
+    @Test fun predictorRejectsControlCharsSaturatesOverflowAndPersistsAtomically() {
+        val file = temp.newFile("hardened_bigrams.tsv")
+        file.writeText(
+            "gboardw\tsafe\t${Int.MAX_VALUE}\n" +
+                "gboardw\tsafe\t50\n" +
+                "bad\t12345\t9\n" +
+                "\tempty\t5\n",
+        )
+        val predictor = VietnamesePredictor(file)
+        predictor.awaitLoaded()
+
+        // Malformed rows ignored; valid row saturated cleanly without Int overflow.
+        assertEquals(listOf("safe"), predictor.suggest("", "gboardw", 4).map { it.text })
+
+        // Control chars in recordPair must be ignored so TSV never corrupts.
+        repeat(5) {
+            predictor.recordPair("bad\tkey", "val")
+            predictor.recordPair("okkey", "bad\nval")
+            predictor.recordPair("okkey", "good")
+        }
+        predictor.flush()
+        assertFalse(file.parentFile!!.resolve(file.name + ".new").exists())
+
+        val reloaded = VietnamesePredictor(file)
+        reloaded.awaitLoaded()
+        assertEquals(listOf("good"), reloaded.suggest("", "okkey", 4).map { it.text })
+        assertTrue(file.readLines().all { it.split('\t').size == 3 })
+    }
 }
