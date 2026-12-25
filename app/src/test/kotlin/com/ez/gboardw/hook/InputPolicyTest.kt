@@ -56,4 +56,45 @@ class InputPolicyTest {
         assertNull(InputPolicy.separatorText(4096, 55, ","))    // Ctrl+comma
         assertNull(InputPolicy.separatorText(0, 66, " "))
     }
+    @Test fun capsModeMatchesAndroidSentenceWordAndCharacterRules() {
+        val capSentences = 1 or InputPolicy.CAP_MODE_SENTENCES
+        val capWords = 1 or InputPolicy.CAP_MODE_WORDS
+        val capChars = 1 or InputPolicy.CAP_MODE_CHARACTERS
+
+        // Start of field and new lines capitalize; any typed letter immediately clears capsMode.
+        assertEquals(InputPolicy.CAP_MODE_SENTENCES, InputPolicy.capsMode("", 0, capSentences))
+        assertEquals(0, InputPolicy.capsMode("X", 1, capSentences))
+        assertEquals(InputPolicy.CAP_MODE_SENTENCES, InputPolicy.capsMode("Xin chào\n", 9, capSentences))
+        assertEquals(InputPolicy.CAP_MODE_SENTENCES, InputPolicy.capsMode("Xin chào\n  ", 11, capSentences))
+        assertEquals(0, InputPolicy.capsMode("Xin chào\nX", 10, capSentences))
+        assertEquals(0, InputPolicy.capsMode("Xin chào ", 9, capSentences))
+
+        // Sentence boundaries (., ?, ! + space, including quotes) capitalize; abbreviations (e.g. ) do not.
+        assertEquals(0, InputPolicy.capsMode("Xin.", 4, capSentences))
+        assertEquals(InputPolicy.CAP_MODE_SENTENCES, InputPolicy.capsMode("Xin. ", 5, capSentences))
+        assertEquals(InputPolicy.CAP_MODE_SENTENCES, InputPolicy.capsMode("Xin? ", 5, capSentences))
+        assertEquals(InputPolicy.CAP_MODE_SENTENCES, InputPolicy.capsMode("Xin! ", 5, capSentences))
+        assertEquals(InputPolicy.CAP_MODE_SENTENCES, InputPolicy.capsMode("Xin.\" ", 6, capSentences))
+        assertEquals(InputPolicy.CAP_MODE_SENTENCES, InputPolicy.capsMode("Xin. \"", 6, capSentences))
+        assertEquals(0, InputPolicy.capsMode("e.g. ", 5, capSentences))
+
+        // Truncated snapshots far inside a document do not falsely treat index 0 as document start,
+        // while newlines inside the window still trigger sentence capitalization.
+        assertEquals(0, InputPolicy.capsMode("", 500, capSentences))
+        assertEquals(0, InputPolicy.capsMode("   ", 500, capSentences))
+        assertEquals(InputPolicy.CAP_MODE_SENTENCES, InputPolicy.capsMode("...tail\n", 500, capSentences))
+        assertEquals(0, InputPolicy.capsMode("...tail\nX", 501, capSentences))
+
+        // CAP_WORDS and CAP_CHARACTERS.
+        assertEquals(InputPolicy.CAP_MODE_WORDS, InputPolicy.capsMode("Xin ", 4, capWords))
+        assertEquals(0, InputPolicy.capsMode("Xin C", 5, capWords))
+        assertEquals(InputPolicy.CAP_MODE_CHARACTERS, InputPolicy.capsMode("AB", 2, capChars))
+
+        // Respects user auto-cap preference and unsupported/no-cap fields.
+        assertEquals(0, InputPolicy.capsMode("", 0, capSentences, autoCapEnabled = false))
+        assertEquals(0, InputPolicy.capsMode("Xin. ", 5, capSentences, autoCapEnabled = false))
+        assertEquals(0, InputPolicy.capsMode("", 0, 1))
+        assertEquals(0, InputPolicy.capsMode("", 0, 0x81 or InputPolicy.CAP_MODE_SENTENCES))
+        assertEquals(0, InputPolicy.capsMode("", 0, 0x11 or InputPolicy.CAP_MODE_SENTENCES))
+    }
 }

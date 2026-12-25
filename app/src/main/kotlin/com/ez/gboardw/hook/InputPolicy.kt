@@ -9,6 +9,82 @@ internal object InputPolicy {
     private const val FLAG_NO_SUGGESTIONS = 0x80000
     // EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING = 0x1000000
     private const val FLAG_NO_PERSONALIZED_LEARNING = 0x1000000
+    // InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS / CAP_WORDS / CAP_SENTENCES
+    const val CAP_MODE_CHARACTERS = 0x1000
+    const val CAP_MODE_WORDS = 0x2000
+    const val CAP_MODE_SENTENCES = 0x4000
+    private const val CAP_MODE_MASK = CAP_MODE_CHARACTERS or CAP_MODE_WORDS or CAP_MODE_SENTENCES
+
+    /**
+     * Pure-JVM equivalent of `TextUtils.getCapsMode(before, before.length, inputType)` respecting
+     * document-start bounds (`cursorOffset == before.length`) and Gboard's auto-cap preference.
+     */
+    fun capsMode(
+        before: CharSequence,
+        cursorOffset: Int,
+        inputType: Int,
+        autoCapEnabled: Boolean = true,
+    ): Int {
+        if (!autoCapEnabled || !supportsField(inputType)) return 0
+        val reqModes = inputType and CAP_MODE_MASK
+        if (reqModes == 0) return 0
+        var mode = 0
+        if (reqModes and CAP_MODE_CHARACTERS != 0) {
+            mode = mode or CAP_MODE_CHARACTERS
+        }
+        if (reqModes and (CAP_MODE_WORDS or CAP_MODE_SENTENCES) == 0) {
+            return mode
+        }
+        val atStartOfText = cursorOffset >= 0 && cursorOffset == before.length
+        var i = before.length
+        while (i > 0) {
+            val c = before[i - 1]
+            if (c != '"' && c != '\'' && Character.getType(c).toByte() != Character.START_PUNCTUATION) {
+                break
+            }
+            i--
+        }
+        var j = i
+        while (j > 0 && (before[j - 1] == ' ' || before[j - 1] == '\t')) {
+            j--
+        }
+        if ((j == 0 && atStartOfText) || (j > 0 && before[j - 1] == '\n')) {
+            return mode or reqModes
+        }
+        if (reqModes and CAP_MODE_SENTENCES == 0) {
+            if (i != j) mode = mode or CAP_MODE_WORDS
+            return mode
+        }
+        if (i == j) {
+            return mode
+        }
+        if (reqModes and CAP_MODE_WORDS != 0) {
+            mode = mode or CAP_MODE_WORDS
+        }
+        while (j > 0) {
+            val c = before[j - 1]
+            if (c != '"' && c != '\'' && Character.getType(c).toByte() != Character.END_PUNCTUATION) {
+                break
+            }
+            j--
+        }
+        if (j > 0) {
+            val c = before[j - 1]
+            if (c == '.' || c == '?' || c == '!') {
+                if (c == '.') {
+                    var k = j - 2
+                    while (k >= 0) {
+                        val prev = before[k]
+                        if (prev == '.') return mode
+                        if (Character.isWhitespace(prev)) break
+                        k--
+                    }
+                }
+                return mode or CAP_MODE_SENTENCES
+            }
+        }
+        return mode
+    }
 
     fun isNonInsertingControl(code: Int): Boolean = code == 59 || code == 60 || code == 115
 

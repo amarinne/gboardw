@@ -8,6 +8,7 @@ import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
@@ -76,7 +77,11 @@ class EngineHook : XposedModule() {
     @Volatile private var icChunkCommitHooked = false
     @Volatile private var icChunkReplaceHooked = false
     @Volatile private var nativeCandidates: NativeCandidateBridge? = null
+    @Volatile private var autoCapBridge: AutoCapBridge? = null
     @Volatile private var editorCandidatesHooked = false
+    @Volatile private var editorAutoCapHooked = false
+    @Volatile private var autoCapPrefEnabled = true
+    private var prefListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     @Volatile private var globeThrottleLatinHooked = false
     @Volatile private var globeThrottleCjkHooked = false
     @Volatile private var subtypeDeferHooked = false
@@ -85,6 +90,7 @@ class EngineHook : XposedModule() {
     @Volatile private var fastPairHooked = false
     @Volatile private var spacebarHooked = false
     private val hookedEditorClasses = HashSet<Class<*>>()
+    private val hookedAutoCapMethods = HashSet<Method>()
     @Volatile private var lastHostCandidateTapMs = 0L
     private var directory: File? = null
     private var imsRef: WeakReference<InputMethodService>? = null
@@ -332,7 +338,11 @@ class EngineHook : XposedModule() {
             onExternalContextChanged = {
                 cancelDeferredStripSync()
                 lastCommittedWord = ""
+                autoCapBridge?.reset()
                 nativeCandidates?.clear(ime)
+            },
+            onAutoCapSync = { before, caret ->
+                syncAutoCapFor(ime, before, caret)
             },
         ) { callback ->
             GuardedHost(AndroidEditor(ime, callback, access))
@@ -362,6 +372,7 @@ class EngineHook : XposedModule() {
             cancelDeferredStripSync()
             if (ime != null) {
                 nativeCandidates?.let { ensureEditorCandidateHooks(ime, it) }
+                ensureEditorAutoCapHook(ime)
             }
             if (session == null && ime != null && capturedEditor != null && access != null && mgrField != null &&
                 InputPolicy.supportsField(capturedEditor.inputType)) {
@@ -397,6 +408,7 @@ class EngineHook : XposedModule() {
             deferredToggleRunnable = task
             mainHandler?.post(task)
         } else {
+            autoCapBridge?.reset()
             val hadStrip = if (session != null) {
                 runCatching {
                     endSession(finish = true, finishForSwitch = true, clearStripSync = false)
@@ -558,6 +570,7 @@ class EngineHook : XposedModule() {
     private fun scheduleDeferredStripSync(
         triggerHostNextWord: Boolean = false,
         refreshBefore: Boolean = false,
+        syncAutoCap: Boolean = false,
     ) {
         val handler = mainHandler ?: return
         val gen = ++stripSyncGen
@@ -568,11 +581,51 @@ class EngineHook : XposedModule() {
             deferredStripRunnable = null
             if (refreshBefore && expected != null) {
                 expected.refreshBeforeFromEditor()
+                if (syncAutoCap) {
+                    syncAutoCapFor(expected.ime, expected.lastBefore(), expected.lastReadCaret)
+                }
             }
             refreshStripNow(triggerHostNextWord = triggerHostNextWord)
         }
         deferredStripRunnable = task
         handler.post(task)
+    }
+
+    private fun syncAutoCapFor(ime: Any, before: String, caret: Int) {
+        val bridge = autoCapBridge ?: return
+        val inputType = liveEditorInfo()?.inputType ?: 0
+        val mode = InputPolicy.capsMode(before, caret, inputType, autoCapPrefEnabled)
+        bridge.update(ime, mode)
+    }
+
+    private fun ensureEditorAutoCapHook(ime: Any) {
+        val bridge = autoCapBridge ?: return
+        val editor = bridge.editorOf(ime) ?: return
+        val autoCapMethod = runCatching {
+            editor.javaClass.getMethod(bridge.updateAutoCapMethod.name, Int::class.javaPrimitiveType)
+        }.getOrNull() ?: return
+        synchronized(hookedAutoCapMethods) {
+            if (!hookedAutoCapMethods.add(autoCapMethod)) return
+        }
+        runCatching {
+            hook(autoCapMethod).intercept { chain ->
+                val capBridge = autoCapBridge
+                if (capBridge != null && !capBridge.isInsideBridgeCall) {
+                    val active = session
+                    val liveIme = active?.ime ?: activeImeRef?.get()
+                    if (liveIme != null && chain.thisObject === capBridge.editorOf(liveIme)) {
+                        val capsMode = (chain.args.getOrNull(0) as? Int) ?: 0
+                        if (isEffectivelyVi() && active != null && active.historyRetained &&
+                            capBridge.shouldSuppressExternal(capsMode)) {
+                            return@intercept null
+                        }
+                        capBridge.onExternalUpdate(capsMode)
+                    }
+                }
+                chain.proceed()
+            }
+            editorAutoCapHooked = true
+        }
     }
 
     private fun publishWordCandidates(active: ComposerSession, word: String) {
@@ -797,6 +850,14 @@ class EngineHook : XposedModule() {
                     changed = true
                 }
                 if (changed) editor.apply()
+                autoCapPrefEnabled = prefs.getBoolean(PREF_AUTO_CAPITALIZATION, true)
+                val listener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
+                    if (key == PREF_AUTO_CAPITALIZATION || key == null) {
+                        autoCapPrefEnabled = sp.getBoolean(PREF_AUTO_CAPITALIZATION, true)
+                    }
+                }
+                prefListener = listener
+                prefs.registerOnSharedPreferenceChangeListener(listener)
             }
         }
         val config = Properties().apply {
@@ -878,6 +939,7 @@ class EngineHook : XposedModule() {
                         .put("ic_chunk_replace_hooked", icChunkReplaceHooked)
                         .put("native_candidates_hooked", nativeCandidates != null)
                         .put("editor_candidates_hooked", editorCandidatesHooked)
+                        .put("auto_cap_hooked", autoCapBridge != null && editorAutoCapHooked)
                         .put("host_next_word_hooked", nativeCandidates?.hostNextWordHooked ?: false)
                         .put("paste_chip_style_hooked", nativeCandidates?.pasteChipStyleHooked ?: false)
                         .put("native_candidates_count", nativeCandidates?.publishedCount ?: 0)
@@ -1005,6 +1067,8 @@ class EngineHook : XposedModule() {
                             }
                         }
                         nativeCandidates?.let { ensureEditorCandidateHooks(ime, it) }
+                        autoCapBridge?.reset()
+                        ensureEditorAutoCapHook(ime)
                         val suggestionsAllowed = InputPolicy.supportsSuggestions(editor.inputType)
                         val learningAllowed = InputPolicy.supportsLearning(editor.inputType, editor.imeOptions)
                         if (isEffectivelyVi() && InputPolicy.supportsField(editor.inputType)) {
@@ -1058,7 +1122,7 @@ class EngineHook : XposedModule() {
                                     // Skip LatinIme so Gboard sends Enter without autocorrecting the word.
                                     imsRef?.get()?.currentInputConnection?.finishComposingText()
                                     lastCommittedWord = ""
-                                    scheduleDeferredStripSync(refreshBefore = true)
+                                    scheduleDeferredStripSync(refreshBefore = true, syncAutoCap = true)
                                     return@intercept false
                                 }
                             }
@@ -1537,6 +1601,9 @@ class EngineHook : XposedModule() {
                 }
             }
             runCatching {
+                autoCapBridge = AutoCapBridge.from(access)
+            }
+            runCatching {
                 val bridge = NativeCandidateBridge.from(access)
                 if (bridge != null) {
                     nativeCandidates = bridge
@@ -1643,6 +1710,7 @@ class EngineHook : XposedModule() {
         } finally {
             current.abandon()
             lastCommittedWord = ""
+            autoCapBridge?.reset()
             if (clearStripSync) {
                 nativeCandidates?.clear(current.ime)
             } else {
@@ -1668,6 +1736,7 @@ class EngineHook : XposedModule() {
         const val DIAGNOSTIC = "com.ez.gboardw.DIAGNOSTIC"
         const val CONFIGURE = "com.ez.gboardw.CONFIGURE"
         private const val PAIR_STATE_FILE = "pair_state.properties"
+        private const val PREF_AUTO_CAPITALIZATION = "enable_auto_capitalization"
     }
 }
 

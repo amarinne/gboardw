@@ -15,6 +15,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
     private val onBoundaryReset: (() -> Unit)? = null,
     private val onSuggestionUndone: ((prevWord: String) -> Unit)? = null,
     private val onExternalContextChanged: (() -> Unit)? = null,
+    private val onAutoCapSync: ((before: String, caret: Int) -> Unit)? = null,
     private val hostFactory: (CallbackHost) -> WordComposer.Host) {
     private val activeField = access.field("active")
     private val callbackField = access.field("callback")
@@ -261,6 +262,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
             if (result == WordComposer.Result.APPLIED) {
                 executions++
                 if (maySelect()) select()
+                syncAutoCap()
             }
             onStateChange?.invoke()
             true
@@ -357,6 +359,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                             fail(error)
                         }
                         onSuggestionUndone?.invoke(pendingUndo.prevWordBeforeTap)
+                        syncAutoCap()
                         onStateChange?.invoke()
                         return@guarded true
                     }
@@ -389,6 +392,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                             runCatching { activeComposer.close() }
                             fail(error)
                         }
+                        syncAutoCap()
                         if (committedSpace && onSpaceCommitted != null) {
                             onSpaceCommitted.invoke()
                         } else {
@@ -459,6 +463,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
                 runCatching { activeComposer.close() }
                 fail(error)
             }
+            syncAutoCap()
         }
         applied
     }
@@ -577,6 +582,12 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
             if (start >= end || isAttachedToLiteralOrDigit(beforeText, start)) return ""
             return beforeText.substring(start, end)
         }
+    }
+
+    private fun syncAutoCap() {
+        val sink = onAutoCapSync ?: return
+        if (lastReadCaret < 0) refreshBeforeFromEditor()
+        sink(lastBefore(), lastReadCaret)
     }
 
     private fun fail(error: Throwable) {
