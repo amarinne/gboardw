@@ -89,6 +89,7 @@ class EngineHook : XposedModule() {
     @Volatile private var viDecoderDeferHooked = false
     @Volatile private var fastPairHooked = false
     @Volatile private var spacebarHooked = false
+    private val hookedEditorClasses = HashSet<Class<*>>()
     private val hookedCandidateUpdateMethods = HashSet<Method>()
     private val hookedCandidateAppendMethods = HashSet<Method>()
     private val hookedAutoCapMethods = HashSet<Method>()
@@ -740,6 +741,9 @@ class EngineHook : XposedModule() {
     private fun ensureEditorCandidateHooks(ime: Any, bridge: NativeCandidateBridge) {
         val editor = bridge.editorOf(ime) ?: return
         val editorClass = editor.javaClass
+        synchronized(hookedCandidateUpdateMethods) {
+            if (editorClass in hookedEditorClasses) return
+        }
         val updatedMethod = runCatching {
             editorClass.getMethod(
                 bridge.textCandidatesUpdated.name,
@@ -757,10 +761,14 @@ class EngineHook : XposedModule() {
         var needUpdate = false
         var needAppend = false
         synchronized(hookedCandidateUpdateMethods) {
+            if (editorClass in hookedEditorClasses) return
             needUpdate = hookedCandidateUpdateMethods.add(updatedMethod)
             needAppend = hookedCandidateAppendMethods.add(appendMethod)
+            if (!needUpdate && !needAppend) {
+                hookedEditorClasses.add(editorClass)
+                return
+            }
         }
-        if (!needUpdate && !needAppend) return
         var updatedHandle: XposedInterface.HookHandle? = null
         var appendHandle: XposedInterface.HookHandle? = null
         runCatching {
@@ -841,6 +849,9 @@ class EngineHook : XposedModule() {
                     chain.proceed()
                 }
             }
+            synchronized(hookedCandidateUpdateMethods) {
+                hookedEditorClasses.add(editorClass)
+            }
             editorCandidatesHooked = true
         }.onFailure {
             runCatching { updatedHandle?.unhook() }
@@ -912,6 +923,10 @@ class EngineHook : XposedModule() {
                     if (enable && (id.isEmpty() || id.length > 200 || id != lastIme || lastLanguage != "vi")) {
                         resultCode = 1; resultData = "Activate the intended Vietnamese Telex layout first"; return
                     }
+                    val next = Properties().apply { setProperty("enabled", enable.toString()); setProperty("imeId", id) }
+                    if (runCatching { atomicProperties(File(dir, "config.properties"), next) }.isFailure) {
+                        resultCode = 1; resultData = "Failed to save configuration"; return
+                    }
                     cancelDeferredToggle()
                     runCatching { endSession(true) }.onFailure { failSession(it) }
                     enabled = enable; configuredIme = id
@@ -920,10 +935,6 @@ class EngineHook : XposedModule() {
                         fastPair.resetForDisabled()
                         persistPairStateAsync()
                         spacebarController?.applyLabel(isVirtualVi = false, fallbackRoot = lastInputViewRef?.get())
-                    }
-                    val next = Properties().apply { setProperty("enabled", enable.toString()); setProperty("imeId", id) }
-                    if (runCatching { atomicProperties(File(dir, "config.properties"), next) }.isFailure) {
-                        resultCode = 1; resultData = "Failed to save configuration"; return
                     }
                     resultData = "Saved; reactivate the field to apply"
                 } else {
@@ -1123,8 +1134,8 @@ class EngineHook : XposedModule() {
                     runCatching {
                         endSession(finish = true, finishForSwitch = pendingExplicitViToEnSwitch)
                     }.onFailure { failSession(it) }
-                } else if (nativeCandidates?.isOwningStrip == true) {
-                    runCatching { nativeCandidates?.clear(chain.thisObject) }
+                } else if (current == null && nativeCandidates?.isOwningStrip == true) {
+                    runCatching { nativeCandidates?.clearIfOwnedBy(chain.thisObject) }
                 }
                 if (activeImeRef?.get() === chain.thisObject) {
                     cancelDeferredToggle()

@@ -889,6 +889,40 @@ class StripAndClipboardTest {
         assertEquals(0, bridge.publishedCount)
     }
 
+    @Test fun clearIfOwnedByIgnoresNonOwnerImeAndPreservesActiveStripAndBindings() {
+        val editorA = FakeEditor()
+        val editorB = FakeEditor()
+        val imeA = FakeIme(editorA)
+        val imeB = FakeIme(editorB)
+        val bridge = fakeBridge()
+        val clip = ActiveClipInfo("clip-text", "", false, "${AutoPasteController.CLIP_ICON} clip-text", "Paste clip-text")
+        val items = listOf(SuggestionItem("việt", isNextWord = false))
+
+        bridge.publishWord(imeA, items, sourceWord = "viet", caretOffset = 4, activeClipLabel = clip.chipLabel)
+        assertTrue(bridge.handleRequestCandidates(imeA, maxCount = 6, activeClip = clip, visibleSlots = 3))
+        val boundCand = editorA.lastAppended[0]
+        val pasteCand = editorA.lastAppended[1]
+        assertEquals("việt", bridge.lookupSelection(boundCand)?.item?.text)
+        assertEquals(clip, bridge.lookupPasteSelection(pasteCand))
+
+        // Deactivation of non-owner imeB MUST NOT disturb imeA's ownership, bindings, or paste chip.
+        assertFalse(bridge.clearIfOwnedBy(imeB))
+        assertTrue(bridge.isOwningStrip)
+        assertEquals(1, bridge.publishedCount)
+        assertEquals("việt", bridge.lookupSelection(boundCand)?.item?.text)
+        assertEquals(clip, bridge.lookupPasteSelection(pasteCand))
+        assertEquals(0, editorB.updateCalls)
+        assertEquals(1, editorA.updateCalls)
+
+        // Deactivation of owner imeA clears ownership, bindings, paste ring, and notifies editorA.
+        assertTrue(bridge.clearIfOwnedBy(imeA))
+        assertFalse(bridge.isOwningStrip)
+        assertEquals(0, bridge.publishedCount)
+        assertNull(bridge.lookupSelection(boundCand))
+        assertNull(bridge.lookupPasteSelection(pasteCand))
+        assertEquals(2, editorA.updateCalls)
+    }
+
     @Test fun clipboardTextSafetyPreservesSurrogatesCrlfAndLongTextsWithoutTruncation() {
         // Surrogate pair across boundary 20,000 must not be split into a lone high surrogate.
         val sur = "A".repeat(19_999) + "🎉" + "TAIL"

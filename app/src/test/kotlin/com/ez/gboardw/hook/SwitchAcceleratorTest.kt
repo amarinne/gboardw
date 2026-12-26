@@ -384,4 +384,90 @@ class SwitchAcceleratorTest {
         assertSame(view, mgr.cache[key])
         assertEquals(1, accel.viewPoolPreserves)
     }
+
+    @Test fun concurrentCancelBypassAndReDeferNeverPoisonPreviousLocalesOrClobberNewerPending() {
+        val scheduler = FakeScheduler()
+        val accel = SwitchAccelerator(scheduler)
+        val enList = listOf(Locale.US)
+        val viList = listOf(Locale.forLanguageTag("vi"))
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            // 1. Concurrent cancel/bypass vs re-defer on the same facilitator must restore [en_US]
+            // inside decoderLock so re-defer NEVER captures stale spoofed [vi] as previousLocales.
+            repeat(50) {
+                val fac = FakeDelightFacilitator(enList)
+                assertTrue(accel.maybeDeferViDecoderReset(
+                    enabled = true,
+                    lastLanguage = "en",
+                    locales = viList,
+                    facilitator = fac,
+                    invokeOriginal = { fac.activeLocales = viList; true },
+                ))
+                val latch = java.util.concurrent.CountDownLatch(1)
+                val bypass = pool.submit {
+                    latch.await()
+                    accel.maybeDeferViDecoderReset(
+                        enabled = false,
+                        lastLanguage = "en",
+                        locales = viList,
+                        facilitator = fac,
+                        invokeOriginal = { true },
+                    )
+                }
+                val redefer = pool.submit {
+                    latch.await()
+                    accel.maybeDeferViDecoderReset(
+                        enabled = true,
+                        lastLanguage = "en",
+                        locales = viList,
+                        facilitator = fac,
+                        invokeOriginal = { fac.activeLocales = viList; true },
+                    )
+                }
+                latch.countDown()
+                bypass.get()
+                redefer.get()
+                // Regardless of thread order, cancelling any remaining pending reset MUST end at [en_US],
+                // proving previousLocales was never poisoned with spoofed [vi].
+                accel.cancelPendingViDecoderReset()
+                assertEquals(enList, fac.activeLocales)
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        // 2. If invokeOriginal() returns false while a newer deferred reset was scheduled during
+        // the callback, the failed flush must NOT overwrite the newer pending reset's [vi] locales.
+        val fac2 = FakeDelightFacilitator(enList)
+        assertTrue(accel.maybeDeferViDecoderReset(
+            enabled = true,
+            lastLanguage = "en",
+            locales = viList,
+            facilitator = fac2,
+            invokeOriginal = {
+                // Simulate another thread scheduling a fresh deferred reset while original fails.
+                val t = Thread {
+                    accel.maybeDeferViDecoderReset(
+                        enabled = true,
+                        lastLanguage = "en",
+                        locales = viList,
+                        facilitator = fac2,
+                        invokeOriginal = { fac2.activeLocales = viList; true },
+                    )
+                }
+                t.start()
+                t.join()
+                false
+            },
+        ))
+        assertFalse(accel.flushPendingViDecoderReset(fac2))
+        assertTrue("Newer pending reset must survive failed flush", accel.isViDecoderResetPending)
+        assertEquals("Newer pending reset's [vi] locales must not be clobbered", viList, fac2.activeLocales)
+
+        // 3. Stale timer gen passed to flushPendingViDecoderReset(expectedGen) must NOT flush a newer gen.
+        assertFalse(accel.flushPendingViDecoderReset(fac2, expectedGen = 1L))
+        assertTrue(accel.isViDecoderResetPending)
+        assertTrue(accel.cancelPendingViDecoderReset())
+        assertEquals(enList, fac2.activeLocales)
+    }
 }

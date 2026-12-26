@@ -140,38 +140,35 @@ internal class SwitchAccelerator(
         onAfterReset: () -> Unit = {},
     ): Boolean {
         if ((inDeferredDecoderReset.get() ?: 0) > 0) return false
-        var restoredPrevious: PendingDecoderReset? = null
-        var cancelledExisting = false
-        val scheduledGen: Long = synchronized(decoderLock) {
+        return synchronized(decoderLock) {
             val existingPending = pendingDecoderReset
             if (existingPending != null && existingPending.facilitator != null &&
                 facilitator != null && existingPending.facilitator !== facilitator) {
-                // Prior facilitator is being replaced: restore its locales before doing anything else.
-                restoredPrevious = detachPendingLocked()
-                cancelledExisting = true
+                // Prior facilitator is being replaced: restore its locales under lock before proceeding.
+                detachAndRestorePendingLocked()
+                viDecoderCancels++
             }
             if (!isSingleViLocale(locales)) {
                 // Switching away from VI: cancel any deferred VI reset so EN/other LM stays untouched.
-                if (pendingDecoderReset != null) {
-                    restoredPrevious = detachPendingLocked()
-                    cancelledExisting = true
+                if (detachAndRestorePendingLocked() != null) {
+                    viDecoderCancels++
                 }
-                -1L
+                false
             } else if (!enabled || !scheduler.isMainThread()) {
                 // Real resetDecoder([vi]) is about to run synchronously or off-main: cancel any
-                // pending deferred reset and restore previousLocales so list.equals(this.s) does not skip it.
-                if (pendingDecoderReset != null) {
-                    restoredPrevious = detachPendingLocked()
-                    cancelledExisting = true
+                // pending deferred reset and restore previousLocales under lock so list.equals(this.s)
+                // never skips loading and concurrent callers never observe stale spoofed locales.
+                if (detachAndRestorePendingLocked() != null) {
+                    viDecoderCancels++
                 }
-                -1L
+                false
             } else {
                 val retainedPending = pendingDecoderReset
                 val coalescedPending = retainedPending?.takeIf {
                     it.facilitator === facilitator || facilitator == null
                 }
                 if (coalescedPending == null && (lastLanguage.isEmpty() || lastLanguage == "vi")) {
-                    -1L
+                    false
                 } else {
                     pendingDecoderTask?.let { scheduler.removeCallbacks(it) }
                     pendingDecoderTask = null
@@ -201,17 +198,10 @@ internal class SwitchAccelerator(
                     )
                     viDecoderDefers++
                     scheduleDecoderFlushLocked(DECODER_DEFER_INITIAL_MS, gen)
-                    gen
+                    true
                 }
             }
         }
-        if (restoredPrevious != null) {
-            restoreFacilitatorLocales(restoredPrevious!!)
-        }
-        if (cancelledExisting) {
-            synchronized(decoderLock) { viDecoderCancels++ }
-        }
-        return scheduledGen > 0L
     }
 
     /**
@@ -225,6 +215,7 @@ internal class SwitchAccelerator(
     }
 
     fun onViKeystroke() {
+        if (pendingDecoderReset == null) return
         if (!scheduler.isMainThread()) return
         synchronized(decoderLock) {
             val pending = pendingDecoderReset ?: return
@@ -236,11 +227,15 @@ internal class SwitchAccelerator(
         }
     }
 
-    fun flushPendingViDecoderReset(expectedFacilitator: Any? = null): Boolean {
-        val pending = synchronized(decoderLock) { detachPendingLocked() } ?: return false
-        // Always restore the actual loaded decoder locales BEFORE calling original resetDecoder([vi])
-        // so Delight5Facilitator's list.equals(this.s) fast path never skips loading the VI decoder.
-        restoreFacilitatorLocales(pending)
+    fun flushPendingViDecoderReset(expectedFacilitator: Any? = null, expectedGen: Long = 0L): Boolean {
+        val pending = synchronized(decoderLock) {
+            val current = pendingDecoderReset ?: return false
+            if (expectedGen != 0L && current.gen != expectedGen) return false
+            // Always restore the actual loaded decoder locales under lock BEFORE calling original
+            // resetDecoder([vi]) so Delight5Facilitator's list.equals(this.s) never skips loading
+            // and no concurrent caller can observe stale spoofed locales.
+            detachAndRestorePendingLocked()
+        } ?: return false
         if (expectedFacilitator != null && pending.facilitator !== expectedFacilitator) {
             return false
         }
@@ -253,8 +248,12 @@ internal class SwitchAccelerator(
             if (prev <= 0) inDeferredDecoderReset.remove() else inDeferredDecoderReset.set(prev)
         }
         if (!succeeded) {
-            // Ensure facilitator locales reflect actual loaded state rather than unapplied [vi].
-            restoreFacilitatorLocales(pending)
+            // Re-restore only if no newer deferred reset replaced this generation while invokeOriginal ran.
+            synchronized(decoderLock) {
+                if (pendingDecoderReset == null && decoderGen == pending.gen) {
+                    restoreFacilitatorLocales(pending)
+                }
+            }
             return false
         }
         synchronized(decoderLock) { viDecoderFlushes++ }
@@ -262,23 +261,20 @@ internal class SwitchAccelerator(
         return true
     }
 
-    fun cancelPendingViDecoderReset(): Boolean {
-        val pending = synchronized(decoderLock) {
-            val detached = detachPendingLocked() ?: return false
-            viDecoderCancels++
-            detached
-        }
-        // Restore the actual loaded decoder locales (e.g., [en_US]) so switching right back
-        // to English hits Delight5Facilitator's list.equals(this.s) fast path with zero reset.
-        restoreFacilitatorLocales(pending)
-        return true
+    fun cancelPendingViDecoderReset(): Boolean = synchronized(decoderLock) {
+        if (detachAndRestorePendingLocked() == null) return false
+        viDecoderCancels++
+        true
     }
 
-    private fun detachPendingLocked(): PendingDecoderReset? {
+    private fun detachAndRestorePendingLocked(): PendingDecoderReset? {
         val pending = pendingDecoderReset ?: return null
         pendingDecoderReset = null
         pendingDecoderTask?.let { scheduler.removeCallbacks(it) }
         pendingDecoderTask = null
+        // Restore the actual loaded decoder locales (e.g., [en_US]) before releasing decoderLock
+        // so concurrent callers never observe stale spoofed [vi] locales.
+        restoreFacilitatorLocales(pending)
         return pending
     }
 
@@ -292,13 +288,7 @@ internal class SwitchAccelerator(
 
     private fun scheduleDecoderFlushLocked(delayMs: Long, gen: Long) {
         val task = Runnable {
-            val shouldFlush = synchronized(decoderLock) {
-                val pending = pendingDecoderReset
-                pending != null && pending.gen == gen
-            }
-            if (shouldFlush) {
-                flushPendingViDecoderReset()
-            }
+            flushPendingViDecoderReset(expectedGen = gen)
         }
         pendingDecoderTask = task
         scheduler.postDelayed(delayMs, task)

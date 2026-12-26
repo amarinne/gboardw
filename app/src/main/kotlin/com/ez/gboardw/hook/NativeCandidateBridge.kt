@@ -275,6 +275,27 @@ internal class NativeCandidateBridge internal constructor(
     }
 
     /**
+     * Releases strip ownership only if [ime] currently owns it, preventing a non-active IME's
+     * deactivation from wiping another active IME's suggestion strip or bindings.
+     */
+    fun clearIfOwnedBy(ime: Any?): Boolean {
+        if (ime == null) return false
+        val wasShown = synchronized(stateLock) {
+            if (pendingIme !== ime || !(stripShown || isOwningStrip)) return false
+            resetOwnershipStateLocked()
+            true
+        }
+        clearPasteCandidates()
+        if (wasShown) {
+            val editor = editorOf(ime)
+            if (editor != null) {
+                invokeBridge { textCandidatesUpdated.invoke(editor, false) }
+            }
+        }
+        return true
+    }
+
+    /**
      * Called from hooked LatinIme.requestCandidates(maxCount, ...).
      * Returns true when we own the strip (caller suppresses stock Delight5 candidate fetch).
      * When [activeClip] is present, keeps top Vietnamese suggestions and reserves the rightmost
