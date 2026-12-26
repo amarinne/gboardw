@@ -123,4 +123,35 @@ class HostProfileTest {
         val withoutOptional = HostProfile.rolesHashFor(HostProfile.roles, HostProfile.optionalRoles - "spacebarUpdate")
         assertNotEquals(base, withoutOptional)
     }
+
+    @Suppress("unused")
+    private class OptionalShapes {
+        fun spacebarOk() {}
+        fun spacebarBad(x: Int) {}
+        fun resetDecoderOk(locales: List<*>, params: Any?): Boolean = true
+        fun resetDecoderBad(locales: String, params: Any?): Boolean = true
+        companion object {
+            @JvmStatic fun timeLimitOk(x: Any): Long = 0L
+            @JvmStatic fun timeLimitBad(x: Any): Int = 0
+        }
+    }
+
+    @Test fun optionalRoleShapeValidationAndKindMismatchesRejectCleanly() {
+        val valid = fixture() + mapOf(
+            "spacebarUpdate" to descriptor(OptionalShapes::class.java.getDeclaredMethod("spacebarOk")),
+            "clipboardTimeLimit" to descriptor(OptionalShapes::class.java.getDeclaredMethod("timeLimitOk", Any::class.java)),
+            "delightResetDecoder" to descriptor(OptionalShapes::class.java.getDeclaredMethod("resetDecoderOk", List::class.java, Any::class.java)),
+        )
+        check(valid)
+
+        reject(fixture() + ("spacebarUpdate" to descriptor(OptionalShapes::class.java.getDeclaredMethod("spacebarBad", Int::class.javaPrimitiveType!!))))
+        reject(fixture() + ("clipboardTimeLimit" to descriptor(OptionalShapes::class.java.getDeclaredMethod("timeLimitBad", Any::class.java))))
+        reject(fixture() + ("delightResetDecoder" to descriptor(OptionalShapes::class.java.getDeclaredMethod("resetDecoderBad", String::class.java, Any::class.java))))
+
+        // Method descriptor for field role and field descriptor for method role must throw IllegalArgumentException.
+        val methodForField = fixture() + ("manager" to fixture().getValue("handle"))
+        val fieldForMethod = fixture() + ("handle" to fixture().getValue("manager"))
+        assertTrue(runCatching { check(methodForField) }.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(runCatching { check(fieldForMethod) }.exceptionOrNull() is IllegalArgumentException)
+    }
 }

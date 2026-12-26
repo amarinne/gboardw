@@ -19,6 +19,11 @@ internal class ResolutionCache(private val file: File) {
         private val GEN_REGEX = Regex("[a-f0-9]{64}")
         private val KEY_REGEX = Regex("[A-Za-z]+")
         private val REASON_REGEX = Regex("[a-z_]{0,64}")
+
+        internal fun sanitizeReason(reason: String): String {
+            if (reason.matches(REASON_REGEX)) return reason
+            return reason.lowercase().replace(Regex("[^a-z_]"), "_").take(64)
+        }
     }
 
     @Synchronized
@@ -80,7 +85,7 @@ internal class ResolutionCache(private val file: File) {
         val p = Properties()
         p["format"] = FORMAT; p["generation"] = record.generation; p["status"] = record.status.name
         p["attempts"] = record.attempts.toString(); p["retry"] = record.retryAfter.toString()
-        p["reason"] = record.reason; p["candidates"] = record.candidates.toString()
+        p["reason"] = sanitizeReason(record.reason); p["candidates"] = record.candidates.coerceIn(0, 100000).toString()
         record.descriptors.forEach { (key,value) -> p["symbol.$key"] = value }
         atomicProperties(file, p)
     }

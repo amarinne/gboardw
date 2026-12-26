@@ -22,6 +22,15 @@ internal object HostProfile {
         "subtypeSwitch", "softKeyboardViewClear", "delightResetDecoder",
         "spacebarUpdate",
     )
+    private val fieldRoles = setOf(
+        "manager", "locale", "definition", "active", "callback",
+        "eventKind", "press", "actions", "modifiers", "code", "payload",
+        "editor", "snapshotOffset",
+    )
+    private val staticMethodRoles = setOf(
+        "ownChange", "enabledEntries", "autoPasteExpired",
+        "clipboardTimeLimit", "clipboardPasteText", "icCommitText",
+    )
     internal fun rolesHashFor(required: Set<String>, optional: Set<String>): String =
         sha256((required.sorted() + listOf("|") + optional.sorted()).joinToString(",").toByteArray())
 
@@ -40,17 +49,16 @@ internal object HostProfile {
             val owner = Class.forName(descriptor.substring(1, ownerEnd).replace('/', '.'), false, loader)
             val member = descriptor.substring(ownerEnd + 3)
             if ('(' in member) {
+                require(role !in fieldRoles) { "Expected field descriptor for $role" }
                 val open = member.indexOf('(')
                 val type = MethodType.fromMethodDescriptorString(member.substring(open), loader)
                 val method = owner.getDeclaredMethod(member.substring(0, open), *type.parameterArray())
                 require(method.returnType == type.returnType())
-                require(Modifier.isStatic(method.modifiers) == (
-                    role == "ownChange" || role == "enabledEntries" || role == "autoPasteExpired" ||
-                    role == "clipboardTimeLimit" || role == "clipboardPasteText" || role == "icCommitText"
-                ))
+                require(Modifier.isStatic(method.modifiers) == (role in staticMethodRoles))
                 require(role == "managerReceiver" || !method.isBridge && !method.isSynthetic)
                 method.isAccessible = true; methods[role] = method
             } else {
+                require(role in fieldRoles) { "Expected method descriptor for $role" }
                 val colon = member.indexOf(':')
                 require(colon > 0)
                 val type = MethodType.fromMethodDescriptorString("()" + member.substring(colon + 1), loader).returnType()
@@ -131,6 +139,83 @@ internal object HostProfile {
         field("modifiers", event, Int::class.javaPrimitiveType!!)
         method("physical", event, bool)
         field("code", action, Int::class.javaPrimitiveType!!); field("payload", action, Any::class.java)
+        validateOptional(a)
+    }
+
+    private fun validateOptional(a: Access) {
+        val void = Void.TYPE
+        val bool = Boolean::class.javaPrimitiveType!!
+        val int = Int::class.javaPrimitiveType!!
+        val long = Long::class.javaPrimitiveType!!
+        a.optionalMethod("setCurrentEntry")?.let { m ->
+            require(m.returnType == void && m.parameterCount == 2) { "setCurrentEntry" }
+        }
+        a.optionalMethod("enabledEntries")?.let { m ->
+            require(m.parameterCount == 0 && List::class.java.isAssignableFrom(m.returnType)) { "enabledEntries" }
+        }
+        a.optionalMethod("autoPasteExpired")?.let { m ->
+            require(m.returnType == bool && m.parameterCount == 1 && List::class.java.isAssignableFrom(m.parameterTypes[0])) { "autoPasteExpired" }
+        }
+        a.optionalMethod("autoPasteDismiss")?.let { m ->
+            require(m.returnType == void && m.parameterCount == 1 && m.parameterTypes[0] == int) { "autoPasteDismiss" }
+        }
+        a.optionalMethod("keyThrottlerInit")?.let { m ->
+            require(m.returnType == void && m.parameterCount == 0) { "keyThrottlerInit" }
+        }
+        a.optionalMethod("keyThrottlerInterval")?.let { m ->
+            require(m.returnType == long && m.parameterCount == 1 && m.parameterTypes[0] == int) { "keyThrottlerInterval" }
+        }
+        a.optionalMethod("clipboardTimeLimit")?.let { m ->
+            require(m.returnType == long && m.parameterCount == 1) { "clipboardTimeLimit" }
+        }
+        a.optionalMethod("clipboardAdapterTrim")?.let { m ->
+            require(m.returnType == void && m.parameterCount == 0) { "clipboardAdapterTrim" }
+        }
+        a.optionalMethod("clipboardItemFromClip")?.let { m ->
+            require(!m.returnType.isPrimitive && m.returnType != void && m.parameterCount == 4 &&
+                m.parameterTypes[0].name == "android.content.Context" &&
+                m.parameterTypes[1].name == "android.content.ClipData" &&
+                m.parameterTypes[2].name == "android.content.ClipDescription" &&
+                m.parameterTypes[3] == bool) { "clipboardItemFromClip" }
+        }
+        a.optionalMethod("clipboardEntityExtract")?.let { m ->
+            require(!m.returnType.isPrimitive && m.returnType != void && m.parameterCount == 2) { "clipboardEntityExtract" }
+        }
+        a.optionalMethod("clipboardPasteText")?.let { m ->
+            require(m.returnType == void && m.parameterCount == 6 &&
+                m.parameterTypes[0].name == "android.content.Context" &&
+                m.parameterTypes[1].name == "java.util.function.Consumer" &&
+                m.parameterTypes[2].name == "android.view.inputmethod.EditorInfo" &&
+                m.parameterTypes[3] == String::class.java &&
+                m.parameterTypes[4] == String::class.java) { "clipboardPasteText" }
+        }
+        a.optionalMethod("icCommitText")?.let { m ->
+            require(m.returnType == void && m.parameterCount == 3 &&
+                m.parameterTypes[0].name == "android.view.inputmethod.InputConnection" &&
+                m.parameterTypes[1] == CharSequence::class.java &&
+                m.parameterTypes[2] == int) { "icCommitText" }
+        }
+        a.optionalMethod("icWrapperReplace")?.let { m ->
+            require(m.returnType == bool && m.parameterTypes.contentEquals(arrayOf(
+                int, int, CharSequence::class.java, bool, bool))) { "icWrapperReplace" }
+        }
+        a.optionalMethod("icWrapperCommit")?.let { m ->
+            require(m.returnType == void && m.parameterTypes.contentEquals(arrayOf(
+                CharSequence::class.java, int))) { "icWrapperCommit" }
+        }
+        a.optionalMethod("subtypeSwitch")?.let { m ->
+            require(m.returnType == void && m.parameterCount == 3) { "subtypeSwitch" }
+        }
+        a.optionalMethod("softKeyboardViewClear")?.let { m ->
+            require(m.returnType == void && m.parameterCount == 1 && m.parameterTypes[0] == bool) { "softKeyboardViewClear" }
+        }
+        a.optionalMethod("delightResetDecoder")?.let { m ->
+            require(m.returnType == bool && m.parameterCount == 2 &&
+                List::class.java.isAssignableFrom(m.parameterTypes[0])) { "delightResetDecoder" }
+        }
+        a.optionalMethod("spacebarUpdate")?.let { m ->
+            require(m.returnType == void && m.parameterCount == 0) { "spacebarUpdate" }
+        }
     }
 
     fun imeId(definition: Any): String {

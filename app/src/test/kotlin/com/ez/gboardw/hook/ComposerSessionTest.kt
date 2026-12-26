@@ -7,7 +7,7 @@ import com.ez.gboardw.engine.GuardedHost
 enum class FakeKind { PRESS, DOWN, UP, LONG_PRESS, SLIDE_DOWN }
 enum class FakeReason { SELF, EXTERNAL }
 class FakeAction(@JvmField val code: Int, @JvmField val payload: Any?)
-class FakeEvent(@JvmField val kind: FakeKind, @JvmField val actions: Array<FakeAction>,
+class FakeEvent(@JvmField val kind: FakeKind?, @JvmField val actions: Array<FakeAction>,
                 @JvmField val modifiers: Int = 0) { fun physical() = false }
 interface FakeComposer {
     fun accepts(event: FakeEvent): Boolean
@@ -547,5 +547,30 @@ class ComposerSessionTest {
         assertFalse(session.beforeHostHandle(globeEvent))
         assertEquals("visibly", manager.callback.text())
         assertNull(manager.active)
+    }
+
+    @Test fun nullEventKindDoesNotCrashOrFailSession() {
+        val (session, manager) = fixture()
+        for (c in "ca") assertTrue(dispatch(session, manager, key(c)))
+        val nullKind = FakeEvent(null, arrayOf(FakeAction(62, " ")))
+        assertFalse(session.beforeHostHandle(nullKind))
+        assertFalse(session.commitSeparatorAfterHostWord(nullKind))
+        assertEquals("", session.failureReason)
+        assertTrue(dispatch(session, manager, key('f')))
+        assertEquals("cà", manager.callback.text())
+    }
+
+    @Test fun selectionFailureAfterCommitSeparatorAfterHostWordConsumesWithoutReplay() {
+        val (session, manager) = fixture()
+        manager.callback.committed = "wrold"
+        manager.rejectSelection = true
+        val space = FakeEvent(FakeKind.PRESS, arrayOf(FakeAction(62, " ")))
+        // Separator is already written; select() failure must NOT escape or return false (which would double-type).
+        assertTrue(session.commitSeparatorAfterHostWord(space))
+        assertEquals("wrold ", manager.callback.text())
+        assertTrue(session.wasEventConsumed(space))
+        assertNull(manager.active)
+        assertTrue(session.failureReason.isNotEmpty())
+        assertFalse(session.commitSeparatorAfterHostWord(space))
     }
 }

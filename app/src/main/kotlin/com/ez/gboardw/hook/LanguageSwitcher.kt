@@ -34,8 +34,13 @@ internal class LanguageSwitcher internal constructor(
         val langTag: String,
     )
 
-    @Volatile private var cachedRawRef: Any? = null
-    @Volatile private var cachedList: List<CachedEntry> = emptyList()
+    private data class CacheSnapshot(
+        val rawRef: Any?,
+        val list: List<CachedEntry>,
+    )
+
+    private val cacheLock = Any()
+    @Volatile private var cacheSnapshot = CacheSnapshot(null, emptyList())
     @Volatile private var cacheRebuilds = 0
 
     internal val rebuildCount: Int get() = cacheRebuilds
@@ -95,41 +100,44 @@ internal class LanguageSwitcher internal constructor(
     }
 
     private fun ensureCache(): List<CachedEntry> {
-        val raw = runCatching { fetchEnabledEntries() }.getOrNull() ?: return cachedList
+        val currentSnap = cacheSnapshot
+        val raw = runCatching { fetchEnabledEntries() }.getOrNull() ?: return currentSnap.list
         // Fast O(1) identity check: Gboard's enabled entries list is an ImmutableList replaced
         // only when the user adds, removes, or reorders languages in settings.
-        if (raw === cachedRawRef && cachedList.isNotEmpty()) return cachedList
-        val entries = raw.filterNotNull()
-        if (entries.isEmpty()) {
-            cachedRawRef = raw
-            cachedList = emptyList()
-            return emptyList()
+        if (raw === currentSnap.rawRef) return currentSnap.list
+        synchronized(cacheLock) {
+            val lockedSnap = cacheSnapshot
+            if (raw === lockedSnap.rawRef) return lockedSnap.list
+            val entries = raw.filterNotNull()
+            if (entries.isEmpty()) {
+                cacheSnapshot = CacheSnapshot(raw, emptyList())
+                return emptyList()
+            }
+            // Secondary content equality check in case a defensive copy was returned with identical entries.
+            val prev = lockedSnap.list
+            if (prev.size == entries.size && entries.indices.all { prev[it].entry == entries[it] }) {
+                cacheSnapshot = CacheSnapshot(raw, prev)
+                return prev
+            }
+            val locales = entries.map { entry ->
+                runCatching { fetchLocale(entry) }.getOrDefault(Locale.ROOT)
+            }
+            val langCounts = HashMap<String, Int>()
+            locales.forEach { loc ->
+                val key = loc.language.lowercase(Locale.ROOT)
+                langCounts[key] = (langCounts[key] ?: 0) + 1
+            }
+            val built = entries.mapIndexed { idx, entry ->
+                val loc = locales[idx]
+                val langKey = loc.language.lowercase(Locale.ROOT)
+                val duplicateLang = (langCounts[langKey] ?: 0) > 1
+                val (code, sub) = formatLabel(loc, duplicateLang)
+                CachedEntry(entry = entry, code = code, sublabel = sub, langTag = langKey)
+            }
+            cacheSnapshot = CacheSnapshot(raw, built)
+            cacheRebuilds++
+            return built
         }
-        // Secondary content equality check in case a defensive copy was returned with identical entries.
-        val prev = cachedList
-        if (prev.size == entries.size && entries.indices.all { prev[it].entry == entries[it] }) {
-            cachedRawRef = raw
-            return prev
-        }
-        val locales = entries.map { entry ->
-            runCatching { fetchLocale(entry) }.getOrDefault(Locale.ROOT)
-        }
-        val langCounts = HashMap<String, Int>()
-        locales.forEach { loc ->
-            val key = loc.language.lowercase(Locale.ROOT)
-            langCounts[key] = (langCounts[key] ?: 0) + 1
-        }
-        val built = entries.mapIndexed { idx, entry ->
-            val loc = locales[idx]
-            val langKey = loc.language.lowercase(Locale.ROOT)
-            val duplicateLang = (langCounts[langKey] ?: 0) > 1
-            val (code, sub) = formatLabel(loc, duplicateLang)
-            CachedEntry(entry = entry, code = code, sublabel = sub, langTag = langKey)
-        }
-        cachedList = built
-        cachedRawRef = raw
-        cacheRebuilds++
-        return built
     }
 
     companion object {

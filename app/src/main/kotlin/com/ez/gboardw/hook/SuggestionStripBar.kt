@@ -109,6 +109,7 @@ internal class SuggestionStripBar {
         val header = headerHolderRef?.get() ?: return cachedSlots
         val found = findCandidateHolder(header) ?: return cachedSlots
         candidateHolderRef = WeakReference(found)
+        if (found.childCount < 2) return cachedSlots
         return found.childCount.coerceIn(2, 9).also { cachedSlots = it }
     }
 
@@ -136,6 +137,7 @@ internal class SuggestionStripBar {
         val track = loadingTrack ?: return
         val thumb = loadingThumb ?: return
         val host = hostViewRef?.get() ?: return
+        if (!track.isAttachedToWindow || !host.isAttachedToWindow) return
         val header = headerHolderRef?.get()
         val ctx = track.context
         (thumb.background as? GradientDrawable)?.setColor(resolveAccent(ctx))

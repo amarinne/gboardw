@@ -99,7 +99,7 @@ internal class FastPairSwitcher {
         }
     }
 
-    private fun isViOnEnHost(): Boolean = virtualViMode || pendingVirtualViOnEnActivate == true
+    fun isViOnEnHost(): Boolean = virtualViMode || pendingVirtualViOnEnActivate == true
 
     fun effectiveLanguage(hostLang: String): String =
         if (hostLang == "en" && isViOnEnHost()) "vi" else hostLang
@@ -254,7 +254,7 @@ internal class FastPairSwitcher {
             "vi" -> when (hostLang) {
                 "en" -> {
                     val activeVirtualVi = lastViEntry ?: primaryVi?.entry
-                    if (!virtualViMode) {
+                    if (!isViOnEnHost()) {
                         val rememberedEn = if (currentEntry != null) currentEntry else lastEnEntry ?: enOpt!!.entry
                         if (!multiVi || chosen.entry == activeVirtualVi) {
                             SwitchTransaction(
@@ -381,7 +381,7 @@ internal class FastPairSwitcher {
                     noChange(PairAction.NoOp)
                 } else {
                     val nextLastPair = when (hostLang) {
-                        "en" -> virtualViMode
+                        "en" -> isViOnEnHost()
                         "vi" -> true
                         else -> lastPairWasVi
                     }
@@ -595,8 +595,8 @@ internal class SpacebarLabelController(
     /** Deferred decorator refresh after restoring EN mode; guards against detached/stale-root decorators. */
     fun syncDecoratorAfterEnRestore(fallbackRoot: View? = null) {
         val decorator = decoratorRef?.get() ?: return
-        val spacebar = runCatching { spacebarField.get(decorator) as? View }.getOrNull()
-        if (spacebar != null && (!spacebar.isAttachedToWindow || !matchesRoot(spacebar, fallbackRoot))) return
+        val spacebar = runCatching { spacebarField.get(decorator) as? View }.getOrNull() ?: return
+        if (!spacebar.isAttachedToWindow || !matchesRoot(spacebar, fallbackRoot)) return
         inSelfUpdate = true
         try {
             runCatching { updateMethod.invoke(decorator) }

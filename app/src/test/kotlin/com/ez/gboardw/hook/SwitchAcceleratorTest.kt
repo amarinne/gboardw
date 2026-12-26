@@ -276,4 +276,112 @@ class SwitchAcceleratorTest {
         assertFalse(accel.isViDecoderResetPending)
         assertEquals(1, resetCalls)
     }
+
+    @Test fun viDecoderPendingResetRestoresLocalesWhenBypassedAndCoalescesOnSameFacilitator() {
+        val scheduler = FakeScheduler()
+        val accel = SwitchAccelerator(scheduler)
+        val enList = listOf(Locale.US)
+        val viList = listOf(Locale.forLanguageTag("vi"))
+        val fac = FakeDelightFacilitator(enList)
+        var resetCalls = 0
+
+        assertTrue(accel.maybeDeferViDecoderReset(
+            enabled = true,
+            lastLanguage = "en",
+            locales = viList,
+            facilitator = fac,
+            invokeOriginal = { resetCalls++; fac.activeLocales = viList; true },
+        ))
+        assertEquals(viList, fac.activeLocales)
+
+        // Second main-thread VI reset after LatinIme(vi).activate() set lastLanguage="vi"
+        // coalesces with existing pending reset and keeps previousLocales=[en_US].
+        assertTrue(accel.maybeDeferViDecoderReset(
+            enabled = true,
+            lastLanguage = "vi",
+            locales = viList,
+            facilitator = fac,
+            invokeOriginal = { resetCalls++; fac.activeLocales = viList; true },
+        ))
+        assertTrue(accel.isViDecoderResetPending)
+
+        // If module is disabled (or called off-main) while deferred reset is pending, it MUST
+        // cancel the pending reset and restore [en_US] so the real resetDecoder([vi]) runs!
+        assertFalse(accel.maybeDeferViDecoderReset(
+            enabled = false,
+            lastLanguage = "vi",
+            locales = viList,
+            facilitator = fac,
+            invokeOriginal = { resetCalls++; true },
+        ))
+        assertFalse(accel.isViDecoderResetPending)
+        assertEquals(enList, fac.activeLocales)
+        scheduler.advanceBy(1_000L)
+        assertEquals(0, resetCalls)
+    }
+
+    @Test fun concurrentFlushAndCancelExecuteOriginalAtMostOnce() {
+        val scheduler = FakeScheduler()
+        val accel = SwitchAccelerator(scheduler)
+        val enList = listOf(Locale.US)
+        val viList = listOf(Locale.forLanguageTag("vi"))
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            repeat(50) {
+                val fac = FakeDelightFacilitator(enList)
+                val calls = java.util.concurrent.atomic.AtomicInteger(0)
+                assertTrue(accel.maybeDeferViDecoderReset(
+                    enabled = true,
+                    lastLanguage = "en",
+                    locales = viList,
+                    facilitator = fac,
+                    invokeOriginal = {
+                        calls.incrementAndGet()
+                        fac.activeLocales = viList
+                        true
+                    },
+                ))
+                val latch = java.util.concurrent.CountDownLatch(1)
+                val f1 = pool.submit<Boolean> { latch.await(); accel.flushPendingViDecoderReset(fac) }
+                val f2 = pool.submit<Boolean> { latch.await(); accel.cancelPendingViDecoderReset() }
+                latch.countDown()
+                val flushed = f1.get()
+                val cancelled = f2.get()
+                assertTrue("Exactly one of flush or cancel should win", flushed xor cancelled)
+                assertEquals(if (flushed) 1 else 0, calls.get())
+                assertFalse(accel.isViDecoderResetPending)
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Suppress("unused")
+    private class ReplacingMapViewManager {
+        var ownership: MutableMap<FakeView, FakeHelper> = HashMap()
+        var cache: MutableMap<FakePoolKey, FakeView> = HashMap()
+        fun clear(clearHolders: Boolean) {
+            ownership = HashMap()
+            cache = HashMap()
+        }
+    }
+
+    @Test fun preserveViewPoolRestoresIntoReplacedMapReference() {
+        val accel = SwitchAccelerator(FakeScheduler(), isView = { it is FakeView })
+        val mgr = ReplacingMapViewManager()
+        val key = FakePoolKey(1, 1)
+        val view = FakeView("body")
+        mgr.cache[key] = view
+        mgr.ownership[view] = FakeHelper(1)
+
+        accel.preserveViewPool(
+            clearHolders = false,
+            prevLocale = Locale.US,
+            nextLocale = Locale.forLanguageTag("vi-VN"),
+            manager = mgr,
+        ) { mgr.clear(false) }
+
+        assertSame(view, mgr.cache[key])
+        assertEquals(1, accel.viewPoolPreserves)
+    }
 }

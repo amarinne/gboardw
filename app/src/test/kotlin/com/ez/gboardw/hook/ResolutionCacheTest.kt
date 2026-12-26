@@ -84,7 +84,49 @@ class ResolutionCacheTest {
         atomicProperties(nested, props)
         assertTrue(nested.isFile)
         assertFalse(nested.parentFile!!.resolve(nested.name + ".new").exists())
+        assertEquals(listOf(nested.name), nested.parentFile!!.list()?.toList())
         val loaded = java.util.Properties().apply { nested.inputStream().use { load(it) } }
         assertEquals("true", loaded.getProperty("enabled"))
+    }
+
+    @Test fun concurrentAtomicPropertiesNeverClobberOrLeakTempFiles() {
+        val dir = temporary.newFolder()
+        val target = dir.resolve("concurrent.properties")
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val tasks = (0 until 40).map { idx ->
+                pool.submit {
+                    val p = java.util.Properties().apply { setProperty("seq", idx.toString()) }
+                    atomicProperties(target, p)
+                }
+            }
+            tasks.forEach { it.get() }
+            assertEquals(listOf(target.name), dir.list()?.toList())
+            val loaded = java.util.Properties().apply { target.inputStream().use { load(it) } }
+            assertNotNull(loaded.getProperty("seq")?.toIntOrNull())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun unsanitizedReasonStringsSurviveCacheRoundTripWithoutCorruptingCache() {
+        val cache = cache()
+        var scans = 0
+        cache.resolve(
+            generation,
+            0,
+            {
+                scans++
+                Record(generation, Status.no_match, reason = "Missing-Role123:" + "x".repeat(80), candidates = 0)
+            },
+            { false },
+        )
+        val stored = cache.read()
+        assertNotNull("Persisted record with sanitized reason must remain readable", stored)
+        assertEquals(Status.no_match, stored!!.status)
+        assertTrue(stored.reason.matches(Regex("[a-z_]{0,64}")))
+        // Subsequent resolve hits persisted negative record instead of rescanning infinitely.
+        assertEquals(Status.no_match, cache.resolve(generation, 1, { scans++; error("Rescan") }, { false }).status)
+        assertEquals(1, scans)
     }
 }

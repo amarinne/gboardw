@@ -6,8 +6,8 @@ import java.util.Properties
 import org.luckypray.dexkit.DexKitCacheBridge
 
 internal object BridgeRunner {
-    var scans = 0; private set
-    var bridges = 0; private set
+    @Volatile var scans = 0; private set
+    @Volatile var bridges = 0; private set
     private var queryCache: QueryCache? = null
 
     @Synchronized
@@ -31,11 +31,17 @@ internal object BridgeRunner {
         val bridge = DexKitCacheBridge.create("gboardw-$generation", baseApk)
         scans++
         try {
-            bridge.withBridge { native -> check(native.getDexNum() > 0) { "No DEX coverage" } }
+            bridge.withBridge { native ->
+                native.setThreadNum(2)
+                check(native.getDexNum() > 0) { "No DEX coverage" }
+            }
             val descriptors = SemanticDiscovery(bridge, loader).discover()
             val access = try { HostProfile.preflight(descriptors, loader) }
             catch (_: ReflectiveOperationException) { return Record(generation, Status.preflight_rejected, reason = "member_changed") to null }
+            catch (_: LinkageError) { return Record(generation, Status.preflight_rejected, reason = "member_changed") to null }
+            catch (_: TypeNotPresentException) { return Record(generation, Status.preflight_rejected, reason = "member_changed") to null }
             catch (_: IllegalArgumentException) { return Record(generation, Status.preflight_rejected, reason = "contract_changed") to null }
+            catch (_: NoSuchElementException) { return Record(generation, Status.preflight_rejected, reason = "contract_changed") to null }
             return Record(generation, Status.resolved, descriptors = descriptors, reason = "semantic_discovery", candidates = descriptors.size) to access
         } catch (miss: DiscoveryMiss) {
             return Record(generation, miss.status, reason = "missing_" + miss.role.replace(Regex("[A-Z]")) { "_" + it.value.lowercase() }, candidates = miss.count) to null
@@ -44,8 +50,8 @@ internal object BridgeRunner {
             return Record(generation, Status.query_error, reason = "query_failed") to null
         } finally {
             runCatching { queryCache?.flush() }
-            bridge.close()
-            bridge.destroy()
+            runCatching { bridge.close() }
+            runCatching { bridge.destroy() }
         }
     }
 }

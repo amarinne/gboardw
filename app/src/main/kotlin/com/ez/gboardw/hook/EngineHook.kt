@@ -89,25 +89,26 @@ class EngineHook : XposedModule() {
     @Volatile private var viDecoderDeferHooked = false
     @Volatile private var fastPairHooked = false
     @Volatile private var spacebarHooked = false
-    private val hookedEditorClasses = HashSet<Class<*>>()
+    private val hookedCandidateUpdateMethods = HashSet<Method>()
+    private val hookedCandidateAppendMethods = HashSet<Method>()
     private val hookedAutoCapMethods = HashSet<Method>()
     @Volatile private var lastHostCandidateTapMs = 0L
-    private var directory: File? = null
-    private var imsRef: WeakReference<InputMethodService>? = null
-    private var lastInputViewRef: WeakReference<View>? = null
-    private var activeImeRef: WeakReference<Any>? = null
+    @Volatile private var directory: File? = null
+    @Volatile private var imsRef: WeakReference<InputMethodService>? = null
+    @Volatile private var lastInputViewRef: WeakReference<View>? = null
+    @Volatile private var activeImeRef: WeakReference<Any>? = null
     @Volatile private var activeEditorInfo: EditorInfo? = null
     @Volatile private var currentEditorInfo: EditorInfo? = null
-    private var installedAccess: Access? = null
-    private var managerFieldRef: Field? = null
-    private var predictor: VietnamesePredictor? = null
-    private var mainHandler: Handler? = null
-    private var stripBar: SuggestionStripBar? = null
+    @Volatile private var installedAccess: Access? = null
+    @Volatile private var managerFieldRef: Field? = null
+    @Volatile private var predictor: VietnamesePredictor? = null
+    @Volatile private var mainHandler: Handler? = null
+    @Volatile private var stripBar: SuggestionStripBar? = null
     @Volatile private var languageSwitcher: LanguageSwitcher? = null
     private var languagePopup: LanguagePopupMenu? = null
-    private var switchAccelerator: SwitchAccelerator? = null
+    @Volatile private var switchAccelerator: SwitchAccelerator? = null
     private val fastPair = FastPairSwitcher()
-    private var spacebarController: SpacebarLabelController? = null
+    @Volatile private var spacebarController: SpacebarLabelController? = null
     private val hostSwitch = HostSwitchScope()
     private var lastCommittedWord = ""
     private var stripSyncGen = 0L
@@ -179,7 +180,18 @@ class EngineHook : XposedModule() {
             ).intercept { chain ->
                 val ims = chain.thisObject as? InputMethodService
                 if (ims != null) imsRef = WeakReference(ims)
-                currentEditorInfo = chain.args.getOrNull(0) as? EditorInfo
+                val editor = chain.args.getOrNull(0) as? EditorInfo
+                currentEditorInfo = editor
+                if (editor != null) {
+                    runCatching {
+                        if (!ClipPrivacyPolicy.allowsCapture(editor)) {
+                            autoPaste?.clearCachedClip()
+                        }
+                        if (!InputPolicy.supportsField(editor.inputType) && session != null) {
+                            endSession(finish = false)
+                        }
+                    }
+                }
                 chain.proceed()
             }
             hook(
@@ -227,12 +239,12 @@ class EngineHook : XposedModule() {
             ).intercept { chain ->
                 runCatching {
                     cancelDeferredToggle()
+                    cancelDeferredStripSync()
                     languagePopup?.dismiss()
                     stripBar?.clearLanguageLoading()
                     autoPaste?.clearCachedClip()
                     lastCommittedWord = ""
                     predictor?.flushAsync()
-                    scheduleStripRefresh()
                 }
                 chain.proceed()
             }
@@ -256,7 +268,7 @@ class EngineHook : XposedModule() {
         fastPair.isEffectivelyVi(enabled, lastLanguage, lastIme, configuredIme)
 
     private fun isVirtualViActive(): Boolean =
-        enabled && lastLanguage == "en" && fastPair.virtualViMode
+        enabled && lastLanguage == "en" && fastPair.isViOnEnHost()
 
     private fun isVirtualViOrPending(): Boolean =
         isVirtualViActive() || (enabled && fastPair.pendingVirtualViOnEnActivate == true &&
@@ -364,7 +376,7 @@ class EngineHook : XposedModule() {
             lastLanguage = "en"
         }
         val ime = activeImeRef?.get() ?: session?.ime
-        val capturedEditor = activeEditorInfo
+        val capturedEditor = liveEditorInfo()
         val capturedConn = runCatching { imsRef?.get()?.currentInputConnection }.getOrNull()
         val access = installedAccess
         val mgrField = managerFieldRef
@@ -390,7 +402,7 @@ class EngineHook : XposedModule() {
                 if (gen != toggleGen || !enabled || !isVirtualViActive()) return@Runnable
                 val curSession = session
                 if (ime != null && activeImeRef?.get() !== ime && curSession?.ime !== ime) return@Runnable
-                if (capturedEditor != null && activeEditorInfo !== capturedEditor) return@Runnable
+                if (capturedEditor != null && liveEditorInfo() !== capturedEditor) return@Runnable
                 val liveConn = runCatching { imsRef?.get()?.currentInputConnection }.getOrNull()
                 if (capturedConn != null && liveConn !== capturedConn) return@Runnable
                 val userTyped = curSession != null && curSession.executions != execBefore
@@ -421,7 +433,7 @@ class EngineHook : XposedModule() {
                 deferredToggleRunnable = null
                 if (gen != toggleGen || !enabled || isVirtualViActive()) return@Runnable
                 if (ime != null && activeImeRef?.get() !== ime) return@Runnable
-                if (capturedEditor != null && activeEditorInfo !== capturedEditor) return@Runnable
+                if (capturedEditor != null && liveEditorInfo() !== capturedEditor) return@Runnable
                 val liveConn = runCatching { imsRef?.get()?.currentInputConnection }.getOrNull()
                 if (capturedConn != null && liveConn !== capturedConn) return@Runnable
                 spacebarController?.syncDecoratorAfterEnRestore(lastInputViewRef?.get())
@@ -625,6 +637,8 @@ class EngineHook : XposedModule() {
                 chain.proceed()
             }
             editorAutoCapHooked = true
+        }.onFailure {
+            synchronized(hookedAutoCapMethods) { hookedAutoCapMethods.remove(autoCapMethod) }
         }
     }
 
@@ -726,94 +740,115 @@ class EngineHook : XposedModule() {
     private fun ensureEditorCandidateHooks(ime: Any, bridge: NativeCandidateBridge) {
         val editor = bridge.editorOf(ime) ?: return
         val editorClass = editor.javaClass
-        synchronized(hookedEditorClasses) {
-            if (!hookedEditorClasses.add(editorClass)) return
-        }
-        runCatching {
-            val updatedMethod = editorClass.getMethod(
+        val updatedMethod = runCatching {
+            editorClass.getMethod(
                 bridge.textCandidatesUpdated.name,
                 Boolean::class.javaPrimitiveType,
             )
-            hook(updatedMethod).intercept { chain ->
-                if (!bridge.isInsideBridgeCall) {
-                    val active = session
-                    if (isVirtualViActive()) {
-                        val liveIme = active?.ime ?: activeImeRef?.get()
-                        if (liveIme == null || chain.thisObject === bridge.editorOf(liveIme)) {
-                            // Never allow stock EN LatinIme to push candidates in Virtual VI,
-                            // even when session == null (URL/Email/Password) or !suggestionsAllowed.
-                            return@intercept null
-                        }
-                    }
-                    if (active != null && isEffectivelyVi() && active.suggestionsAllowed &&
-                        chain.thisObject === bridge.editorOf(active.ime)) {
-                        if (bridge.isOwningStrip || switchAccelerator?.isViDecoderResetPending == true) {
-                            // Prevent stock Gboard from pushing English or Backspace candidates
-                            // while GboardW owns the word or VI reset is deferred.
-                            return@intercept null
-                        }
-                        val hasCandidates = chain.args.getOrNull(0) == true
-                        if (hasCandidates && (SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
-                            if (Looper.myLooper() == Looper.getMainLooper()) {
-                                if (reclaimIfCaretOnWord(active)) return@intercept null
-                            } else {
-                                mainHandler?.post { reclaimIfCaretOnWord(active) }
-                            }
-                        }
-                    }
-                }
-                chain.proceed()
-            }
-            val appendMethod = editorClass.getMethod(
+        }.getOrNull() ?: return
+        val appendMethod = runCatching {
+            editorClass.getMethod(
                 bridge.appendTextCandidates.name,
                 List::class.java,
                 bridge.appendTextCandidates.parameterTypes[1],
                 Boolean::class.javaPrimitiveType,
             )
-            hook(appendMethod).intercept { chain ->
-                if (!bridge.isInsideBridgeCall) {
-                    val active = session
-                    if (isVirtualViActive()) {
-                        val liveIme = active?.ime ?: activeImeRef?.get()
-                        if (liveIme == null || chain.thisObject === bridge.editorOf(liveIme)) {
-                            return@intercept null
+        }.getOrNull() ?: return
+        var needUpdate = false
+        var needAppend = false
+        synchronized(hookedCandidateUpdateMethods) {
+            needUpdate = hookedCandidateUpdateMethods.add(updatedMethod)
+            needAppend = hookedCandidateAppendMethods.add(appendMethod)
+        }
+        if (!needUpdate && !needAppend) return
+        var updatedHandle: XposedInterface.HookHandle? = null
+        var appendHandle: XposedInterface.HookHandle? = null
+        runCatching {
+            if (needUpdate) {
+                updatedHandle = hook(updatedMethod).intercept { chain ->
+                    if (!bridge.isInsideBridgeCall) {
+                        val active = session
+                        if (isVirtualViActive()) {
+                            val liveIme = active?.ime ?: activeImeRef?.get()
+                            if (liveIme == null || chain.thisObject === bridge.editorOf(liveIme)) {
+                                // Never allow stock EN LatinIme to push candidates in Virtual VI,
+                                // even when session == null (URL/Email/Password) or !suggestionsAllowed.
+                                return@intercept null
+                            }
                         }
-                    }
-                    if (active != null && isEffectivelyVi() && active.suggestionsAllowed &&
-                        chain.thisObject === bridge.editorOf(active.ime)) {
-                        if (bridge.isOwningStrip || switchAccelerator?.isViDecoderResetPending == true) {
-                            return@intercept null
-                        }
-                        if ((SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
-                            if (Looper.myLooper() == Looper.getMainLooper()) {
-                                val word = active.cursorWord()
-                                if (word.isNotEmpty() && !active.isLiteralMode && !active.isCaretMidWord) {
-                                    publishWordCandidates(active, word)
-                                    return@intercept null
+                        if (active != null && isEffectivelyVi() && active.suggestionsAllowed &&
+                            chain.thisObject === bridge.editorOf(active.ime)) {
+                            if (bridge.isOwningStrip || switchAccelerator?.isViDecoderResetPending == true) {
+                                // Prevent stock Gboard from pushing English or Backspace candidates
+                                // while GboardW owns the word or VI reset is deferred.
+                                return@intercept null
+                            }
+                            val hasCandidates = chain.args.getOrNull(0) == true
+                            if (hasCandidates && (SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
+                                if (Looper.myLooper() == Looper.getMainLooper()) {
+                                    if (reclaimIfCaretOnWord(active)) return@intercept null
+                                } else {
+                                    mainHandler?.post { reclaimIfCaretOnWord(active) }
                                 }
-                            } else {
-                                mainHandler?.post { reclaimIfCaretOnWord(active) }
                             }
                         }
                     }
-                    // Off-main-safe cached clip & slot count (never walks Android Views off main thread).
-                    val clip = autoPaste?.cachedClipInfo()
-                    val list = chain.args.getOrNull(0) as? List<*>
-                    if (clip != null && list != null && list.isNotEmpty()) {
-                        val highlighted = chain.args.getOrNull(1)
-                        val hasMore = chain.args.getOrNull(2) == true
-                        val slots = stripBar?.cachedSlotCount() ?: NativeCandidateBridge.DEFAULT_VISIBLE_SLOTS
-                        val augmented = runCatching {
-                            bridge.injectPasteCandidate(list, highlighted, clip, slots)
-                        }.getOrNull()
-                        if (augmented != null) {
-                            return@intercept chain.proceed(arrayOf(augmented, highlighted, hasMore))
+                    chain.proceed()
+                }
+            }
+            if (needAppend) {
+                appendHandle = hook(appendMethod).intercept { chain ->
+                    if (!bridge.isInsideBridgeCall) {
+                        val active = session
+                        if (isVirtualViActive()) {
+                            val liveIme = active?.ime ?: activeImeRef?.get()
+                            if (liveIme == null || chain.thisObject === bridge.editorOf(liveIme)) {
+                                return@intercept null
+                            }
+                        }
+                        if (active != null && isEffectivelyVi() && active.suggestionsAllowed &&
+                            chain.thisObject === bridge.editorOf(active.ime)) {
+                            if (bridge.isOwningStrip || switchAccelerator?.isViDecoderResetPending == true) {
+                                return@intercept null
+                            }
+                            if ((SystemClock.uptimeMillis() - lastHostCandidateTapMs) >= 350L) {
+                                if (Looper.myLooper() == Looper.getMainLooper()) {
+                                    val word = active.cursorWord()
+                                    if (word.isNotEmpty() && !active.isLiteralMode && !active.isCaretMidWord) {
+                                        publishWordCandidates(active, word)
+                                        return@intercept null
+                                    }
+                                } else {
+                                    mainHandler?.post { reclaimIfCaretOnWord(active) }
+                                }
+                            }
+                        }
+                        // Off-main-safe cached clip & slot count (never walks Android Views off main thread).
+                        val clip = autoPaste?.cachedClipInfo()
+                        val list = chain.args.getOrNull(0) as? List<*>
+                        if (clip != null && list != null && list.isNotEmpty()) {
+                            val highlighted = chain.args.getOrNull(1)
+                            val hasMore = chain.args.getOrNull(2) == true
+                            val slots = stripBar?.cachedSlotCount() ?: NativeCandidateBridge.DEFAULT_VISIBLE_SLOTS
+                            val augmented = runCatching {
+                                bridge.injectPasteCandidate(list, highlighted, clip, slots)
+                            }.getOrNull()
+                            if (augmented != null) {
+                                return@intercept chain.proceed(arrayOf(augmented, highlighted, hasMore))
+                            }
                         }
                     }
+                    chain.proceed()
                 }
-                chain.proceed()
             }
             editorCandidatesHooked = true
+        }.onFailure {
+            runCatching { updatedHandle?.unhook() }
+            runCatching { appendHandle?.unhook() }
+            synchronized(hookedCandidateUpdateMethods) {
+                if (needUpdate) hookedCandidateUpdateMethods.remove(updatedMethod)
+                if (needAppend) hookedCandidateAppendMethods.remove(appendMethod)
+            }
         }
     }
 
@@ -881,12 +916,15 @@ class EngineHook : XposedModule() {
                     runCatching { endSession(true) }.onFailure { failSession(it) }
                     enabled = enable; configuredIme = id
                     if (!enable) {
+                        switchAccelerator?.cancelPendingViDecoderReset()
                         fastPair.resetForDisabled()
                         persistPairStateAsync()
                         spacebarController?.applyLabel(isVirtualVi = false, fallbackRoot = lastInputViewRef?.get())
                     }
                     val next = Properties().apply { setProperty("enabled", enable.toString()); setProperty("imeId", id) }
-                    atomicProperties(File(dir, "config.properties"), next)
+                    if (runCatching { atomicProperties(File(dir, "config.properties"), next) }.isFailure) {
+                        resultCode = 1; resultData = "Failed to save configuration"; return
+                    }
                     resultData = "Saved; reactivate the field to apply"
                 } else {
                     val active = session
@@ -967,7 +1005,7 @@ class EngineHook : XposedModule() {
         val info = context.packageManager.getPackageInfo(TARGET, 0)
         val appInfo = info.applicationInfo!!
         val artifacts = (listOf(appInfo.sourceDir) +
-            (appInfo.splitSourceDirs?.toList() ?: emptyList())).map(::File)
+            (appInfo.splitSourceDirs?.toList()?.sorted() ?: emptyList())).map(::File)
         baseApkFile = artifacts.first()
         val artifactStats = artifacts.joinToString("\n") { "${it.path}:${it.length()}:${it.lastModified()}" }
         val gen = sha256(("cache${ResolutionCache.FORMAT}/${SemanticDiscovery.REVISION}/$TARGET/" +
@@ -1034,13 +1072,13 @@ class EngineHook : XposedModule() {
                 val ime = chain.thisObject
                 if (ime != null) {
                     runCatching {
-                        val lang = (localeField.get(ime) as Locale).language
+                        val lang = (localeField.get(ime) as Locale).language.lowercase(Locale.ROOT)
                         val definition = definitionField.get(ime)
                         val imeId = HostProfile.imeId(requireNotNull(definition))
-                        val editor = chain.args[0] as EditorInfo
+                        val editor = chain.args.getOrNull(0) as? EditorInfo
                         activeImeRef = WeakReference(ime)
                         activeEditorInfo = editor
-                        currentEditorInfo = editor
+                        if (editor != null) currentEditorInfo = editor
                         lastLanguage = lang
                         lastIme = imeId
                         hostSwitch.clearNext()
@@ -1069,9 +1107,9 @@ class EngineHook : XposedModule() {
                         nativeCandidates?.let { ensureEditorCandidateHooks(ime, it) }
                         autoCapBridge?.reset()
                         ensureEditorAutoCapHook(ime)
-                        val suggestionsAllowed = InputPolicy.supportsSuggestions(editor.inputType)
-                        val learningAllowed = InputPolicy.supportsLearning(editor.inputType, editor.imeOptions)
-                        if (isEffectivelyVi() && InputPolicy.supportsField(editor.inputType)) {
+                        val suggestionsAllowed = editor != null && InputPolicy.supportsSuggestions(editor.inputType)
+                        val learningAllowed = editor != null && InputPolicy.supportsLearning(editor.inputType, editor.imeOptions)
+                        if (editor != null && isEffectivelyVi() && InputPolicy.supportsField(editor.inputType)) {
                             session = createSessionFor(ime, access, managerField, suggestionsAllowed, learningAllowed)
                         }
                         scheduleStripRefresh()
@@ -1085,6 +1123,8 @@ class EngineHook : XposedModule() {
                     runCatching {
                         endSession(finish = true, finishForSwitch = pendingExplicitViToEnSwitch)
                     }.onFailure { failSession(it) }
+                } else if (nativeCandidates?.isOwningStrip == true) {
+                    runCatching { nativeCandidates?.clear(chain.thisObject) }
                 }
                 if (activeImeRef?.get() === chain.thisObject) {
                     cancelDeferredToggle()
@@ -1679,6 +1719,27 @@ class EngineHook : XposedModule() {
             log("hooks installed ($resolution); configured=$enabled")
         } catch (error: Throwable) {
             hooks.forEach { runCatching { it.unhook() } }
+            installedAccess = null
+            managerFieldRef = null
+            languageSwitcher = null
+            spacebarController = null
+            autoPaste = null
+            autoCapBridge = null
+            nativeCandidates = null
+            globeThrottleLatinHooked = false
+            globeThrottleCjkHooked = false
+            subtypeDeferHooked = false
+            viewPoolPreserveHooked = false
+            viDecoderDeferHooked = false
+            fastPairHooked = false
+            spacebarHooked = false
+            nativePasteHooked = false
+            clipboardHistoryHooked = false
+            clipboardAdapterTrimHooked = false
+            clipboardCaptureHooked = false
+            clipboardPasteHooked = false
+            icChunkReplaceHooked = false
+            icChunkCommitHooked = false
             resolution = "installation_rejected:" + error.javaClass.simpleName
             log(resolution)
         }

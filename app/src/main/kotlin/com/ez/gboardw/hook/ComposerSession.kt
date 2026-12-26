@@ -167,7 +167,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
         val decision: Decision
         if (!press) {
             key = null
-            decision = if ((kind as Enum<*>).name == "SLIDE_DOWN" && physicalMethod.invoke(event) != true)
+            decision = if ((kind as? Enum<*>)?.name == "SLIDE_DOWN" && physicalMethod.invoke(event) != true)
                 Decision.HOST_INSERTION else Decision.NON_INSERTING
         } else {
             val actions = actionsField.get(event) as? Array<*>
@@ -246,7 +246,7 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
         val key = lastKey
         val text = when {
             key != null -> key.toString().takeIf { key != '\b' && !WordComposer.isWordKey(key) }
-            (eventKindField.get(event) as Enum<*>).name in PHASE_KINDS -> null
+            (eventKindField.get(event) as? Enum<*>)?.name in PHASE_KINDS -> null
             else -> (actionsField.get(event) as? Array<*>)?.singleOrNull()?.let {
                 InputPolicy.separatorText(modifiersField.getInt(event), codeField.getInt(it), payloadField.get(it))
             }
@@ -254,14 +254,20 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
         return guarded {
             clearInterestCache()
             ensureComposer()
-            val result = composer!!.commitAfterHostWord(text)
+            val activeComposer = composer!!
+            val result = activeComposer.commitAfterHostWord(text)
             if (result == WordComposer.Result.REJECTED) return@guarded false
             lastConsumedEvent = event
             undoRecord = null
             onBoundaryReset?.invoke()
             if (result == WordComposer.Result.APPLIED) {
                 executions++
-                if (maySelect()) select()
+                try {
+                    if (maySelect()) select()
+                } catch (error: Throwable) {
+                    runCatching { activeComposer.close() }
+                    fail(error)
+                }
                 syncAutoCap()
             }
             onStateChange?.invoke()

@@ -382,4 +382,16 @@ class AutoCapTest {
         assertEquals("Xin ", words.backend.text)
         assertTrue("CAP_WORDS should turn Shift ON after suggestion + trailing space", words.isShifted)
     }
+
+    @Test fun failedAutoCapBridgeUpdateDoesNotPoisonLastSyncedMode() {
+        val h = GboardAutoCapHarness()
+        assertTrue(h.autoCapBridge.update(h.ime, InputPolicy.CAP_MODE_SENTENCES))
+        assertEquals(InputPolicy.CAP_MODE_SENTENCES, h.autoCapBridge.lastSyncedCapsMode)
+
+        // Simulate reflected updateAutoCapState throwing while trying to clear caps to 0.
+        h.backend.onAutoCap = { throw IllegalStateException("host editor rejected") }
+        assertFalse(h.autoCapBridge.update(h.ime, 0))
+        assertEquals(InputPolicy.CAP_MODE_SENTENCES, h.autoCapBridge.lastSyncedCapsMode)
+        assertFalse(h.autoCapBridge.shouldSuppressExternal(InputPolicy.CAP_MODE_WORDS))
+    }
 }

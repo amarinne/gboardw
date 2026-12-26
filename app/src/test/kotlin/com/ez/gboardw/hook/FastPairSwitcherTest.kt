@@ -214,6 +214,24 @@ class FastPairSwitcherTest {
         )
         assertNull(switcher.pendingVirtualViOnEnActivate)
         assertFalse(switcher.virtualViMode)
+
+        // Tapping VI again in popup while pendingVirtualViOnEnActivate==true is NoOp (not redundant toggle).
+        switcher.onHostActivated("ko")
+        switcher.onPopupSelect(enabled = true, hostLang = "ko", chosen = vi, options = sixLanguages)
+        assertTrue(switcher.isViOnEnHost())
+        val togglesBefore = switcher.instantToggles
+        assertEquals(
+            PairAction.NoOp,
+            switcher.onPopupSelect(enabled = true, hostLang = "en", chosen = vi, options = sixLanguages, currentEntry = en.entry),
+        )
+        assertEquals(togglesBefore, switcher.instantToggles)
+
+        // Switching to JA while pendingVirtualViOnEnActivate==true preserves lastPairWasVi=true.
+        assertEquals(
+            PairAction.SwitchHost(ja),
+            switcher.onPopupSelect(enabled = true, hostLang = "en", chosen = ja, options = sixLanguages, currentEntry = en.entry),
+        )
+        assertTrue(switcher.lastPairWasVi)
     }
 
     @Test

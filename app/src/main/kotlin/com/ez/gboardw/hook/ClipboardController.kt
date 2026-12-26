@@ -131,9 +131,9 @@ internal class ClipContentAccessor(
             val boolFields = contentType.declaredFields.filter { f ->
                 !Modifier.isStatic(f.modifiers) && f.type == Boolean::class.javaPrimitiveType
             }.onEach { it.isAccessible = true }
-            val probeCtor = contentType.declaredConstructors.firstOrNull { c ->
+            val probeCtor = contentType.declaredConstructors.filter { c ->
                 c.parameterCount >= 5 && c.parameterTypes[0] == String::class.java
-            }?.apply { isAccessible = true }
+            }.maxByOrNull { it.parameterCount }?.apply { isAccessible = true }
 
             var textField: Field? = null
             var uriField: Field? = null
@@ -156,7 +156,8 @@ internal class ClipContentAccessor(
                 val boolParamIndices = probeCtor.parameterTypes.indices.filter {
                     probeCtor.parameterTypes[it] == Boolean::class.javaPrimitiveType
                 }
-                val baseProbe = instantiate(if (boolParamIndices.size == 1) boolParamIndices[0] else -1)
+                val baseFalseProbe = instantiate(-1)
+                val baseProbe = if (boolParamIndices.size == 1) instantiate(boolParamIndices[0]) else baseFalseProbe
                 if (baseProbe != null) {
                     val contentStr = baseProbe.toString()
                     val textMarker = TEXT_MARKER_REGEX.find(contentStr)?.groupValues?.get(1)
@@ -167,25 +168,20 @@ internal class ClipContentAccessor(
                     itemTypeField = if (itemTypeMarker != null) {
                         intFields.firstOrNull { runCatching { it.getInt(baseProbe) == itemTypeMarker }.getOrDefault(false) }
                     } else null
-                    if (boolParamIndices.size == 1) {
-                        if (contentStr.contains("isSensitive=true")) {
-                            isSensitiveField = boolFields.singleOrNull {
-                                runCatching { it.getBoolean(baseProbe) }.getOrDefault(false)
+                    // Diff each boolean constructor param against the all-false baseline so derived
+                    // or default-true boolean fields never mask discovery of isSensitive.
+                    for (boolParamIdx in boolParamIndices) {
+                        val probe = if (boolParamIndices.size == 1) baseProbe else (instantiate(boolParamIdx) ?: continue)
+                        if (probe.toString().contains("isSensitive=true")) {
+                            val candidate = boolFields.singleOrNull { f ->
+                                val isTrue = runCatching { f.getBoolean(probe) }.getOrDefault(false)
+                                val wasFalse = baseFalseProbe == null ||
+                                    !runCatching { f.getBoolean(baseFalseProbe) }.getOrDefault(true)
+                                isTrue && wasFalse
                             }
-                        }
-                    } else if (boolParamIndices.size > 1) {
-                        // Probe each boolean constructor parameter independently so additional
-                        // boolean fields never defeat singleOrNull discovery of isSensitive.
-                        for (boolParamIdx in boolParamIndices) {
-                            val probe = instantiate(boolParamIdx) ?: continue
-                            if (probe.toString().contains("isSensitive=true")) {
-                                val candidate = boolFields.singleOrNull {
-                                    runCatching { it.getBoolean(probe) }.getOrDefault(false)
-                                }
-                                if (candidate != null) {
-                                    isSensitiveField = candidate
-                                    break
-                                }
+                            if (candidate != null) {
+                                isSensitiveField = candidate
+                                break
                             }
                         }
                     }
@@ -215,8 +211,7 @@ internal class AutoPasteController internal constructor(
     private val plainTextSetField: Field?,
 ) {
     @Volatile private var activeHelperRef: WeakReference<Any>? = null
-    @Volatile private var probedItemClass: Class<*>? = null
-    @Volatile private var contentAccessor: ClipContentAccessor? = null
+    @Volatile private var cachedAccessor: Pair<Class<*>, ClipContentAccessor>? = null
     @Volatile private var cachedClip: ActiveClipInfo? = null
     @Volatile var longClipCache: LongClipCache? = null
 
@@ -385,11 +380,10 @@ internal class AutoPasteController internal constructor(
     }
 
     private fun accessorFor(itemClass: Class<*>): ClipContentAccessor {
-        val existing = contentAccessor
-        if (existing != null && probedItemClass === itemClass) return existing
+        val existing = cachedAccessor
+        if (existing != null && existing.first === itemClass) return existing.second
         return ClipContentAccessor.probe(itemClass).also {
-            contentAccessor = it
-            probedItemClass = itemClass
+            cachedAccessor = itemClass to it
         }
     }
 
@@ -589,7 +583,7 @@ internal class ClipboardHistoryBridge internal constructor(
         val merged = ClipboardHistoryPolicy.mergeAndDeduplicate(
             unpinned = unpinned,
             pinned = pinned,
-            other = other,
+            other = other.filterNot { contentAccessor.read(it).isSensitive },
             includeHeaders = includeHeaders,
             headerRecent = headerRecent,
             headerPinned = headerPinned,
@@ -802,9 +796,10 @@ internal object ClipboardTextSafety {
             return runCatching { ic.commitText(text, 1) }.getOrDefault(false)
         }
         if (asyncExecutor != null && syncBarrierChars > 0 && text.length > syncBarrierChars) {
+            val immutableSnapshot = text.toString()
             asyncExecutor.execute {
                 runCatching {
-                    commitTextChunkedSync(ic, text, maxChunkChars, syncBarrierChars, isStillActive, clockNanos)
+                    commitTextChunkedSync(ic, immutableSnapshot, maxChunkChars, syncBarrierChars, isStillActive, clockNanos)
                 }
             }
             return true
@@ -889,7 +884,7 @@ internal class LongClipCache(
     private var totalChars = 0
 
     fun remember(dbText: String, fullText: String) {
-        if (fullText.length <= dbText.length || fullText.length > maxTotalChars) return
+        if (maxEntries <= 0 || dbText.isEmpty() || fullText.length <= dbText.length || fullText.length > maxTotalChars) return
         val entry = Entry(
             dbLength = dbText.length,
             dbHash = dbText.hashCode(),
@@ -907,7 +902,7 @@ internal class LongClipCache(
                     break
                 }
             }
-            while (entries.size >= maxEntries || (entries.isNotEmpty() && totalChars + entry.fullText.length > maxTotalChars)) {
+            while (entries.isNotEmpty() && (entries.size >= maxEntries || totalChars + entry.fullText.length > maxTotalChars)) {
                 totalChars -= entries.removeFirst().fullText.length
             }
             entries.addLast(entry)

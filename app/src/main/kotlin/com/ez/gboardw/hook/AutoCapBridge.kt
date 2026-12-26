@@ -29,10 +29,9 @@ internal class AutoCapBridge internal constructor(
 
     fun update(ime: Any, capsMode: Int): Boolean {
         val editor = editorOf(ime) ?: return false
-        lastSyncedCapsMode = capsMode
         val prev = bridgeCallDepth.get() ?: 0
         bridgeCallDepth.set(prev + 1)
-        return try {
+        val ok = try {
             runCatching {
                 updateAutoCapMethod.invoke(editor, capsMode)
                 true
@@ -40,6 +39,8 @@ internal class AutoCapBridge internal constructor(
         } finally {
             if (prev <= 0) bridgeCallDepth.remove() else bridgeCallDepth.set(prev)
         }
+        if (ok) lastSyncedCapsMode = capsMode
+        return ok
     }
 
     /**

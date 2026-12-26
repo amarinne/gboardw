@@ -3,6 +3,7 @@ package com.ez.gboardw.hook
 import com.ez.gboardw.engine.NativeEngine
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -242,12 +243,27 @@ internal class VietnamesePredictor(private val storageFile: File? = null) {
             }
             if (loadedEntries.isNotEmpty()) {
                 synchronized(userBigrams) {
+                    // Snapshot any pairs recorded before initial disk load finished so they remain
+                    // MRU after loading older disk entries and are never evicted by MAX_USER_KEYS.
+                    val inMemory = LinkedHashMap<String, LinkedHashMap<String, Int>>(userBigrams.size)
+                    userBigrams.forEach { (k, v) -> inMemory[k] = LinkedHashMap(v) }
+                    userBigrams.clear()
                     for ((prev, next, count) in loadedEntries) {
                         val map = userBigrams.getOrPut(prev) { LinkedHashMap() }
                         map[next] = addCountSaturated(map[next] ?: 0, count)
                         if (map.size > MAX_NEXT_PER_WORD) {
                             val weakest = map.entries.minByOrNull { it.value }?.key
                             if (weakest != null) map.remove(weakest)
+                        }
+                    }
+                    inMemory.forEach { (prev, nexts) ->
+                        val map = userBigrams.getOrPut(prev) { LinkedHashMap() }
+                        nexts.forEach { (next, count) ->
+                            map[next] = addCountSaturated(map[next] ?: 0, count)
+                            if (map.size > MAX_NEXT_PER_WORD) {
+                                val weakest = map.entries.minByOrNull { it.value }?.key
+                                if (weakest != null) map.remove(weakest)
+                            }
                         }
                     }
                     while (userBigrams.size > MAX_USER_KEYS) {
@@ -276,7 +292,7 @@ internal class VietnamesePredictor(private val storageFile: File? = null) {
         runCatching {
             val parent = file.absoluteFile.parentFile!!
             parent.mkdirs()
-            val temp = File(parent, file.name + ".new")
+            val temp = Files.createTempFile(parent.toPath(), "${file.name}.", ".new").toFile()
             try {
                 FileOutputStream(temp).use { fos ->
                     val out = fos.bufferedWriter(Charsets.UTF_8)

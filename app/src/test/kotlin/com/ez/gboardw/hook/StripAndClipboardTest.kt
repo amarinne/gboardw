@@ -1369,4 +1369,127 @@ class StripAndClipboardTest {
         assertEquals(listOf("good"), reloaded.suggest("", "okkey", 4).map { it.text })
         assertTrue(file.readLines().all { it.split('\t').size == 3 })
     }
+
+    @Suppress("unused")
+    private class FakeDefaultTrueBoolClipContent(
+        @JvmField val text: String,
+        @JvmField val htmlText: String,
+        @JvmField val itemType: Int,
+        @JvmField val uri: String,
+        @JvmField val isSensitive: Boolean,
+    ) {
+        // Derived boolean that defaults to true whenever text is non-empty.
+        @JvmField val hasText: Boolean = text.isNotEmpty()
+        // Shorter legacy constructor lacking isSensitive (probe must pick the canonical 5-arg ctor).
+        constructor(text: String, htmlText: String, itemType: Int, uri: String) : this(text, htmlText, itemType, uri, false)
+        override fun toString(): String =
+            "dt[text=$text, htmlText=$htmlText, itemType=$itemType, uri=$uri, hasText=$hasText, isSensitive=$isSensitive]"
+    }
+
+    @Suppress("unused")
+    private class FakeDefaultTrueBoolClipItem(@JvmField val content: FakeDefaultTrueBoolClipContent)
+
+    @Test fun clipContentAccessorFindsIsSensitiveDespiteDefaultTrueFieldAndMultipleCtors() {
+        val accessor = ClipContentAccessor.probe(FakeDefaultTrueBoolClipItem::class.java)
+        val secret = FakeDefaultTrueBoolClipItem(FakeDefaultTrueBoolClipContent("otp-1234", "", 0, "", true))
+        val normal = FakeDefaultTrueBoolClipItem(FakeDefaultTrueBoolClipContent("hello", "", 0, "", false))
+        assertTrue(accessor.read(secret).isSensitive)
+        assertFalse(accessor.read(normal).isSensitive)
+    }
+
+    @Test fun clipboardHistoryBridgeExcludesSensitiveItemsFromOtherSectionToo() {
+        val bridge = ClipboardHistoryBridge.from(FakeClipboardUtils::class.java)!!
+        val normalOther = FakeClipItem(FakeClipContent("", "", 2, 0, "content://shot/1", 0, isSensitive = false))
+        val secretOther = FakeClipItem(FakeClipContent("otp-secret", "", 2, 0, "", 0, isSensitive = true))
+        FakeClipboardUtils.unpinnedRows = emptyList()
+        FakeClipboardUtils.pinnedRows = emptyList()
+        FakeClipboardUtils.otherRows = listOf(normalOther, secretOther)
+        val result = bridge.loadPersistentHistory(null, includeHeaders = false) as List<*>
+        assertEquals(listOf(normalOther), result)
+    }
+
+    @Test fun asyncChunkedPasteSnapshotsMutableCharSequenceBeforeReturning() {
+        val sb = StringBuilder("A".repeat(ClipboardTextSafety.SYNC_BARRIER_CHARS + 500))
+        val expected = sb.toString()
+        val deferred = ArrayList<Runnable>()
+        val committed = StringBuilder()
+        val ic = java.lang.reflect.Proxy.newProxyInstance(
+            android.view.inputmethod.InputConnection::class.java.classLoader,
+            arrayOf(android.view.inputmethod.InputConnection::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "beginBatchEdit", "endBatchEdit" -> true
+                "getCursorCapsMode" -> 0
+                "commitText" -> { committed.append(args!![0] as CharSequence); true }
+                else -> false
+            }
+        } as android.view.inputmethod.InputConnection
+
+        assertTrue(ClipboardTextSafety.commitTextChunked(ic, sb, asyncExecutor = { deferred.add(it) }, clockNanos = { 0L }))
+        // Mutate the original StringBuilder after commitTextChunked returned and before async task runs.
+        sb.replace(0, sb.length, "MUTATED")
+        assertEquals(1, deferred.size)
+        deferred[0].run()
+        assertEquals(expected, committed.toString())
+    }
+
+    @Test fun longClipCacheGuardsEmptyDbTextAndZeroCapacity() {
+        val zeroCap = LongClipCache(maxEntries = 0, maxTotalChars = 1_000)
+        zeroCap.remember("abc", "abcdef")
+        assertEquals("abc", zeroCap.resolve("abc"))
+
+        val normal = LongClipCache(maxEntries = 2, maxTotalChars = 1_000)
+        normal.remember("", "abcdef")
+        assertEquals("", normal.resolve(""))
+    }
+
+    @Test fun languageSwitcherCachesEmptyListAndHandlesConcurrentReaders() {
+        var fetches = 0
+        val emptyList = emptyList<Any>()
+        val switcher = LanguageSwitcher(
+            setCurrentEntry = { _, _, _ -> },
+            fetchEnabledEntries = { fetches++; emptyList },
+            fetchManager = { Any() },
+            fetchCurrentEntry = { null },
+            fetchLocale = { Locale.US },
+            switchReason = "LANGUAGE_PICKER",
+        )
+        assertEquals(0, switcher.count())
+        assertEquals(0, switcher.count())
+        assertEquals(0, switcher.rebuildCount)
+
+        data class Entry(val id: String, val locale: Locale)
+        val entries = listOf(Entry("en", Locale.US), Entry("vi", Locale.forLanguageTag("vi-VN")))
+        val concurrentSwitcher = LanguageSwitcher(
+            setCurrentEntry = { _, _, _ -> },
+            fetchEnabledEntries = { entries },
+            fetchManager = { Any() },
+            fetchCurrentEntry = { entries[0] },
+            fetchLocale = { (it as Entry).locale },
+            switchReason = "LANGUAGE_PICKER",
+        )
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+        try {
+            val jobs = (0 until 20).map { pool.submit<Int> { concurrentSwitcher.listOptions().size } }
+            jobs.forEach { assertEquals(2, it.get()) }
+            assertEquals(1, concurrentSwitcher.rebuildCount)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun predictorPreservesEarlyInMemoryPairsWhenFullDiskFileLoads() {
+        val file = temp.newFile("full_400_bigrams.tsv")
+        val sb = StringBuilder()
+        for (i in 1..VietnamesePredictor.MAX_USER_KEYS) {
+            sb.append("disk").append(i).append('\t').append("val").append(i).append("\t5\n")
+        }
+        file.writeText(sb.toString())
+
+        val predictor = VietnamesePredictor(file)
+        // Record a fresh pair while (or right as) initial disk load is queued/running.
+        repeat(4) { predictor.recordPair("freshlive", "target") }
+        predictor.awaitLoaded()
+        assertEquals(listOf("target"), predictor.suggest("", "freshlive", 2).map { it.text })
+    }
 }

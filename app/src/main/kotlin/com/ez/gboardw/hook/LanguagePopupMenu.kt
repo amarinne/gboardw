@@ -159,9 +159,11 @@ internal class LanguagePopupMenu(
     fun dismiss() {
         cancelArm()
         popupActiveFromHold = false
+        draggedOutOfGlobe = false
         hoveredIndex = -1
         runCatching { popup?.dismiss() }
         popup = null
+        palette = null
         cellViews.clear()
         cellCodeViews.clear()
         cellSubViews.clear()
@@ -170,6 +172,8 @@ internal class LanguagePopupMenu(
 
     private fun cancelArm() {
         longPressArmed = false
+        armedViewRef = null
+        armedGlobeRef = null
         handler.removeCallbacks(longPressRunnable)
     }
 
@@ -179,7 +183,8 @@ internal class LanguagePopupMenu(
         val options = switcher.listOptions(fallbackActiveLang = activeLang, activeLangOverride = activeLang)
         if (options.size < 2) return
         val ctx = hostView.context
-        if (hostView.windowToken == null) return
+        if (hostView.windowToken == null || !hostView.isAttachedToWindow ||
+            !globeView.isAttachedToWindow || globeView.width <= 0 || globeView.height <= 0) return
 
         // Cancel Gboard's own globe-key press/long-press so it neither fires short-tap nor opens the system dialog.
         sendSyntheticCancel(hostView)
@@ -297,6 +302,8 @@ internal class LanguagePopupMenu(
             pw.showAtLocation(hostView, Gravity.NO_GRAVITY, x, y)
             popup = pw
             popupActiveFromHold = true
+        }.onFailure {
+            dismiss()
         }
     }
 

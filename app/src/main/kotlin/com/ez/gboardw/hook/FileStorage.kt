@@ -31,7 +31,7 @@ internal fun atomicReplace(temp: File, target: File) {
 internal fun atomicProperties(file: File, properties: Properties) {
     val parent = file.absoluteFile.parentFile!!
     parent.mkdirs()
-    val temp = File(parent, file.name + ".new")
+    val temp = Files.createTempFile(parent.toPath(), "${file.name}.", ".new").toFile()
     try {
         FileOutputStream(temp).use { properties.store(it, null); it.fd.sync() }
         atomicReplace(temp, file)

@@ -52,19 +52,18 @@ internal class SwitchAccelerator(
         val gen: Long,
     )
 
-    private var inDeferredSubtype = false
+    private val decoderLock = Any()
+    private val inDeferredSubtype = ThreadLocal<Int>()
     private var subtypeGen = 0L
     private var pendingSubtypeTask: Runnable? = null
 
-    private var inDeferredDecoderReset = false
+    private val inDeferredDecoderReset = ThreadLocal<Int>()
     private var decoderGen = 0L
-    private var pendingDecoderReset: PendingDecoderReset? = null
+    @Volatile private var pendingDecoderReset: PendingDecoderReset? = null
     private var pendingDecoderTask: Runnable? = null
 
-    @Volatile private var cachedViewPoolClass: Class<*>? = null
-    @Volatile private var cachedViewCacheField: Field? = null
-    @Volatile private var cachedFacilitatorClass: Class<*>? = null
-    @Volatile private var cachedLocalesField: Field? = null
+    @Volatile private var cachedViewPool: Pair<Class<*>, Field>? = null
+    @Volatile private var cachedFacilitator: Pair<Class<*>, Field>? = null
 
     @Volatile var subtypeDefers: Int = 0; private set
     @Volatile var viewPoolPreserves: Int = 0; private set
@@ -76,17 +75,18 @@ internal class SwitchAccelerator(
         get() = pendingDecoderReset != null
 
     fun deferSubtypeSwitch(invokeOriginal: () -> Unit): Boolean {
-        if (inDeferredSubtype || !scheduler.isMainThread()) return false
+        if ((inDeferredSubtype.get() ?: 0) > 0 || !scheduler.isMainThread()) return false
         pendingSubtypeTask?.let { scheduler.removeCallbacks(it) }
         val gen = ++subtypeGen
         val task = Runnable {
             if (gen != subtypeGen) return@Runnable
             pendingSubtypeTask = null
-            inDeferredSubtype = true
+            val prev = inDeferredSubtype.get() ?: 0
+            inDeferredSubtype.set(prev + 1)
             try {
                 invokeOriginal()
             } finally {
-                inDeferredSubtype = false
+                if (prev <= 0) inDeferredSubtype.remove() else inDeferredSubtype.set(prev)
             }
         }
         pendingSubtypeTask = task
@@ -119,8 +119,11 @@ internal class SwitchAccelerator(
         }
         invokeClear()
         if (snapshot.isNotEmpty()) {
+            val liveMap = cachedViewPool?.takeIf { it.first === manager.javaClass }
+                ?.let { runCatching { it.second.get(manager) as? Map<*, *> }.getOrNull() }
+                ?: cacheMap
             @Suppress("UNCHECKED_CAST")
-            val mutable = cacheMap as? MutableMap<Any?, Any?>
+            val mutable = liveMap as? MutableMap<Any?, Any?>
             if (mutable != null) {
                 mutable.putAll(snapshot)
                 viewPoolPreserves++
@@ -136,50 +139,79 @@ internal class SwitchAccelerator(
         invokeOriginal: () -> Boolean,
         onAfterReset: () -> Unit = {},
     ): Boolean {
-        if (inDeferredDecoderReset) return false
-        val existingPending = pendingDecoderReset
-        if (existingPending != null && existingPending.facilitator != null &&
-            facilitator != null && existingPending.facilitator !== facilitator) {
-            // Prior facilitator is being replaced: always restore its locales before doing anything else.
-            cancelPendingViDecoderReset()
+        if ((inDeferredDecoderReset.get() ?: 0) > 0) return false
+        var restoredPrevious: PendingDecoderReset? = null
+        var cancelledExisting = false
+        val scheduledGen: Long = synchronized(decoderLock) {
+            val existingPending = pendingDecoderReset
+            if (existingPending != null && existingPending.facilitator != null &&
+                facilitator != null && existingPending.facilitator !== facilitator) {
+                // Prior facilitator is being replaced: restore its locales before doing anything else.
+                restoredPrevious = detachPendingLocked()
+                cancelledExisting = true
+            }
+            if (!isSingleViLocale(locales)) {
+                // Switching away from VI: cancel any deferred VI reset so EN/other LM stays untouched.
+                if (pendingDecoderReset != null) {
+                    restoredPrevious = detachPendingLocked()
+                    cancelledExisting = true
+                }
+                -1L
+            } else if (!enabled || !scheduler.isMainThread()) {
+                // Real resetDecoder([vi]) is about to run synchronously or off-main: cancel any
+                // pending deferred reset and restore previousLocales so list.equals(this.s) does not skip it.
+                if (pendingDecoderReset != null) {
+                    restoredPrevious = detachPendingLocked()
+                    cancelledExisting = true
+                }
+                -1L
+            } else {
+                val retainedPending = pendingDecoderReset
+                val coalescedPending = retainedPending?.takeIf {
+                    it.facilitator === facilitator || facilitator == null
+                }
+                if (coalescedPending == null && (lastLanguage.isEmpty() || lastLanguage == "vi")) {
+                    -1L
+                } else {
+                    pendingDecoderTask?.let { scheduler.removeCallbacks(it) }
+                    pendingDecoderTask = null
+                    // Keep Delight5Facilitator's active locales field in sync with [vi] while the heavy
+                    // native decoder reset is deferred so LatinIme sends UPDATE_CURRENT_IME_LOCALES(-10065)
+                    // with [vi] and updates the spacebar label to "Tiếng Việt" immediately.
+                    val localesField = if (facilitator != null && locales != null) {
+                        findFacilitatorLocalesField(facilitator, locales)
+                    } else null
+                    val previousLocales = if (coalescedPending != null) {
+                        coalescedPending.previousLocales
+                    } else {
+                        localesField?.let { runCatching { it.get(facilitator) }.getOrNull() }
+                    }
+                    if (localesField != null && facilitator != null && locales != null) {
+                        runCatching { localesField.set(facilitator, locales) }
+                    }
+                    val gen = ++decoderGen
+                    pendingDecoderReset = PendingDecoderReset(
+                        facilitator = facilitator,
+                        localesField = localesField,
+                        previousLocales = previousLocales,
+                        invokeOriginal = invokeOriginal,
+                        onAfterReset = onAfterReset,
+                        deferredAtMs = scheduler.uptimeMillis(),
+                        gen = gen,
+                    )
+                    viDecoderDefers++
+                    scheduleDecoderFlushLocked(DECODER_DEFER_INITIAL_MS, gen)
+                    gen
+                }
+            }
         }
-        if (!isSingleViLocale(locales)) {
-            // Switching away from VI: cancel any deferred VI reset so EN/other LM stays untouched.
-            cancelPendingViDecoderReset()
-            return false
+        if (restoredPrevious != null) {
+            restoreFacilitatorLocales(restoredPrevious!!)
         }
-        if (!enabled || !scheduler.isMainThread()) return false
-        if (lastLanguage.isEmpty() || lastLanguage == "vi") return false
-
-        pendingDecoderTask?.let { scheduler.removeCallbacks(it) }
-        // Keep Delight5Facilitator's active locales field in sync with [vi] while the heavy
-        // native decoder reset is deferred so LatinIme sends UPDATE_CURRENT_IME_LOCALES(-10065)
-        // with [vi] and updates the spacebar label to "Tiếng Việt" immediately.
-        val retainedPending = pendingDecoderReset
-        val localesField = if (facilitator != null && locales != null) {
-            findFacilitatorLocalesField(facilitator, locales)
-        } else null
-        val previousLocales = if (retainedPending != null && retainedPending.facilitator === facilitator) {
-            retainedPending.previousLocales
-        } else {
-            localesField?.let { runCatching { it.get(facilitator) }.getOrNull() }
+        if (cancelledExisting) {
+            synchronized(decoderLock) { viDecoderCancels++ }
         }
-        if (localesField != null && facilitator != null && locales != null) {
-            runCatching { localesField.set(facilitator, locales) }
-        }
-        val gen = ++decoderGen
-        pendingDecoderReset = PendingDecoderReset(
-            facilitator = facilitator,
-            localesField = localesField,
-            previousLocales = previousLocales,
-            invokeOriginal = invokeOriginal,
-            onAfterReset = onAfterReset,
-            deferredAtMs = scheduler.uptimeMillis(),
-            gen = gen,
-        )
-        viDecoderDefers++
-        scheduleDecoderFlush(DECODER_DEFER_INITIAL_MS, gen)
-        return true
+        return scheduledGen > 0L
     }
 
     /**
@@ -193,20 +225,19 @@ internal class SwitchAccelerator(
     }
 
     fun onViKeystroke() {
-        val pending = pendingDecoderReset ?: return
         if (!scheduler.isMainThread()) return
-        val elapsed = scheduler.uptimeMillis() - pending.deferredAtMs
-        val remaining = DECODER_DEFER_MAX_MS - elapsed
-        if (remaining <= 0L) return
-        pendingDecoderTask?.let { scheduler.removeCallbacks(it) }
-        scheduleDecoderFlush(minOf(DECODER_DEFER_KEYSTROKE_PUSH_MS, remaining), pending.gen)
+        synchronized(decoderLock) {
+            val pending = pendingDecoderReset ?: return
+            val elapsed = scheduler.uptimeMillis() - pending.deferredAtMs
+            val remaining = DECODER_DEFER_MAX_MS - elapsed
+            if (remaining <= 0L) return
+            pendingDecoderTask?.let { scheduler.removeCallbacks(it) }
+            scheduleDecoderFlushLocked(minOf(DECODER_DEFER_KEYSTROKE_PUSH_MS, remaining), pending.gen)
+        }
     }
 
     fun flushPendingViDecoderReset(expectedFacilitator: Any? = null): Boolean {
-        val pending = pendingDecoderReset ?: return false
-        pendingDecoderReset = null
-        pendingDecoderTask?.let { scheduler.removeCallbacks(it) }
-        pendingDecoderTask = null
+        val pending = synchronized(decoderLock) { detachPendingLocked() } ?: return false
         // Always restore the actual loaded decoder locales BEFORE calling original resetDecoder([vi])
         // so Delight5Facilitator's list.equals(this.s) fast path never skips loading the VI decoder.
         restoreFacilitatorLocales(pending)
@@ -214,32 +245,41 @@ internal class SwitchAccelerator(
             return false
         }
         var succeeded = false
-        inDeferredDecoderReset = true
+        val prev = inDeferredDecoderReset.get() ?: 0
+        inDeferredDecoderReset.set(prev + 1)
         try {
             succeeded = runCatching { pending.invokeOriginal() }.getOrDefault(false)
         } finally {
-            inDeferredDecoderReset = false
+            if (prev <= 0) inDeferredDecoderReset.remove() else inDeferredDecoderReset.set(prev)
         }
         if (!succeeded) {
             // Ensure facilitator locales reflect actual loaded state rather than unapplied [vi].
             restoreFacilitatorLocales(pending)
             return false
         }
-        viDecoderFlushes++
+        synchronized(decoderLock) { viDecoderFlushes++ }
         pending.onAfterReset()
         return true
     }
 
     fun cancelPendingViDecoderReset(): Boolean {
-        val pending = pendingDecoderReset ?: return false
-        pendingDecoderReset = null
-        pendingDecoderTask?.let { scheduler.removeCallbacks(it) }
-        pendingDecoderTask = null
+        val pending = synchronized(decoderLock) {
+            val detached = detachPendingLocked() ?: return false
+            viDecoderCancels++
+            detached
+        }
         // Restore the actual loaded decoder locales (e.g., [en_US]) so switching right back
         // to English hits Delight5Facilitator's list.equals(this.s) fast path with zero reset.
         restoreFacilitatorLocales(pending)
-        viDecoderCancels++
         return true
+    }
+
+    private fun detachPendingLocked(): PendingDecoderReset? {
+        val pending = pendingDecoderReset ?: return null
+        pendingDecoderReset = null
+        pendingDecoderTask?.let { scheduler.removeCallbacks(it) }
+        pendingDecoderTask = null
+        return pending
     }
 
     private fun restoreFacilitatorLocales(pending: PendingDecoderReset) {
@@ -250,11 +290,15 @@ internal class SwitchAccelerator(
         runCatching { field.set(fac, prev) }
     }
 
-    private fun scheduleDecoderFlush(delayMs: Long, gen: Long) {
+    private fun scheduleDecoderFlushLocked(delayMs: Long, gen: Long) {
         val task = Runnable {
-            val pending = pendingDecoderReset
-            if (pending == null || pending.gen != gen) return@Runnable
-            flushPendingViDecoderReset()
+            val shouldFlush = synchronized(decoderLock) {
+                val pending = pendingDecoderReset
+                pending != null && pending.gen == gen
+            }
+            if (shouldFlush) {
+                flushPendingViDecoderReset()
+            }
         }
         pendingDecoderTask = task
         scheduler.postDelayed(delayMs, task)
@@ -262,8 +306,8 @@ internal class SwitchAccelerator(
 
     private fun findFacilitatorLocalesField(facilitator: Any, locales: List<*>): Field? {
         val cls = facilitator.javaClass
-        val cached = if (cachedFacilitatorClass === cls) cachedLocalesField else null
-        if (cached != null) return cached
+        val cached = cachedFacilitator
+        if (cached != null && cached.first === cls) return cached.second
         val matches = cls.declaredFields.filter { f ->
             !Modifier.isStatic(f.modifiers) &&
                 !Modifier.isFinal(f.modifiers) &&
@@ -279,16 +323,15 @@ internal class SwitchAccelerator(
             }
             ?: return null
         chosen.isAccessible = true
-        cachedFacilitatorClass = cls
-        cachedLocalesField = chosen
+        cachedFacilitator = cls to chosen
         return chosen
     }
 
     private fun findViewCacheMap(manager: Any): Map<*, *>? {
         val cls = manager.javaClass
-        val cached = if (cachedViewPoolClass === cls) cachedViewCacheField else null
-        if (cached != null) {
-            return runCatching { cached.get(manager) as? Map<*, *> }.getOrNull()
+        val cached = cachedViewPool
+        if (cached != null && cached.first === cls) {
+            return runCatching { cached.second.get(manager) as? Map<*, *> }.getOrNull()
         }
         val mapFields = cls.declaredFields.filter {
             !Modifier.isStatic(it.modifiers) && Map::class.java.isAssignableFrom(it.type)
@@ -304,8 +347,7 @@ internal class SwitchAccelerator(
             val value = sample.value ?: continue
             val key = sample.key ?: continue
             if (isView(value) && !isView(key)) {
-                cachedViewPoolClass = cls
-                cachedViewCacheField = field
+                cachedViewPool = cls to field
                 return map
             }
         }
