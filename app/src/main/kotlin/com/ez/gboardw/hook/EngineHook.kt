@@ -152,7 +152,7 @@ class EngineHook : XposedModule() {
                     runCatching {
                         tryAttachStrip(ims, view)
                         if (isVirtualViActive()) {
-                            spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = view)
+                            spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = view, captureCurrentAsEn = false)
                         }
                         scheduleStripRefresh()
                     }
@@ -429,7 +429,6 @@ class EngineHook : XposedModule() {
     private fun performInstantPairToggle(toVi: Boolean, liveHostLang: String = lastLanguage) {
         val startNs = System.nanoTime()
         cancelDeferredToggle()
-        val gen = toggleGuard.begin(toVi)
         if (lastLanguage.isEmpty() && liveHostLang == "en") {
             lastLanguage = "en"
         }
@@ -455,6 +454,7 @@ class EngineHook : XposedModule() {
             }
             spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get())
             val execBefore = session?.executions ?: 0
+            val gen = toggleGuard.begin(toVi = true)
             val task = Runnable {
                 deferredToggleRunnable = null
                 val plan = toggleGuard.consume(gen, hadStrip = false, supportsSuggestions = false) ?: return@Runnable
@@ -491,6 +491,7 @@ class EngineHook : XposedModule() {
             }
             spacebarController?.applyLabelFast(isVirtualVi = false, fallbackRoot = lastInputViewRef?.get())
             val supportsSuggestions = capturedEditor != null && InputPolicy.supportsSuggestions(capturedEditor.inputType)
+            val gen = toggleGuard.begin(toVi = false)
             val task = Runnable {
                 deferredToggleRunnable = null
                 val plan = toggleGuard.consume(gen, hadStrip = hadStrip, supportsSuggestions = supportsSuggestions)
@@ -632,6 +633,7 @@ class EngineHook : XposedModule() {
     }
 
     private fun onComposerStateChanged(active: ComposerSession) {
+        if (session !== active) return
         cancelDeferredToggle()
         switchAccelerator?.onViKeystroke()
         if (isEffectivelyVi() && active.suggestionsAllowed &&
@@ -1179,7 +1181,7 @@ class EngineHook : XposedModule() {
                         mainHandler?.post {
                             stripBar?.clearLanguageLoading()
                             if (isVirtualViActive()) {
-                                spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get())
+                                spacebarController?.applyLabelFast(isVirtualVi = true, fallbackRoot = lastInputViewRef?.get(), captureCurrentAsEn = false)
                             } else if (lang == "en" && prevVirtualVi) {
                                 spacebarController?.applyLabel(isVirtualVi = false, fallbackRoot = lastInputViewRef?.get())
                             }
@@ -1500,7 +1502,11 @@ class EngineHook : XposedModule() {
                                 controller.onDecoratorUpdated(
                                     decorator = decorator,
                                     isVirtualVi = isVirtualViOrPending(),
-                                    hostLang = lastLanguage,
+                                    hostLang = SpacebarLabelController.resolveHostLanguage(
+                                        lastLanguage = lastLanguage,
+                                        targetSwitchLang = hostSwitch.next?.language,
+                                        liveEntryLang = languageSwitcher?.currentLocale()?.language,
+                                    ),
                                 )
                             }
                         }

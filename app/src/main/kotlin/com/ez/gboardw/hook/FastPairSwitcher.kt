@@ -578,7 +578,7 @@ internal class SpacebarLabelController(
      * Ultra-fast (<50us) label update for the synchronous toggle tap frame: updates the cached
      * TextView text directly without invoking Gboard's reflected SpacebarDecorator.update().
      */
-    fun applyLabelFast(isVirtualVi: Boolean, fallbackRoot: View?) {
+    fun applyLabelFast(isVirtualVi: Boolean, fallbackRoot: View?, captureCurrentAsEn: Boolean = true) {
         val cachedTv = labelViewRef?.get()?.takeIf {
             it.isAttachedToWindow && it.visibility == View.VISIBLE && matchesRoot(it, fallbackRoot)
         }
@@ -590,9 +590,11 @@ internal class SpacebarLabelController(
                 ?: labelViewRef?.get()?.takeIf { it.isAttachedToWindow && matchesRoot(it, fallbackRoot) }
         } ?: return
         if (isVirtualVi) {
-            val cur = tv.text?.toString()?.trim().orEmpty()
-            if (cur.isNotEmpty() && cur != VI_LABEL) {
-                savedEnLabel = cur
+            if (captureCurrentAsEn) {
+                val cur = tv.text?.toString()?.trim().orEmpty()
+                if (cur.isNotEmpty() && cur != VI_LABEL) {
+                    savedEnLabel = cur
+                }
             }
             if (tv.text?.toString() != VI_LABEL) {
                 tv.text = VI_LABEL
@@ -689,6 +691,30 @@ internal class SpacebarLabelController(
 
     companion object {
         const val VI_LABEL = "Tiếng Việt"
+
+        /**
+         * Resolves the decorator's effective host language during synchronous host switches where
+         * [lastLanguage] has not yet updated:
+         * - Switching away from English (e.g. EN -> JA): trust [targetSwitchLang] so an incoming
+         *   non-English decorator is never misclassified as English.
+         * - Switching into English (e.g. JA -> EN / pending Virtual VI): classify as "en" once
+         *   [liveEntryLang] has flipped to "en" (or is unavailable), never while [liveEntryLang]
+         *   is still non-English.
+         * - Outside an in-flight switch: prefer live [liveEntryLang], falling back to [lastLanguage].
+         */
+        internal fun resolveHostLanguage(
+            lastLanguage: String,
+            targetSwitchLang: String? = null,
+            liveEntryLang: String? = null,
+        ): String {
+            val target = targetSwitchLang?.lowercase(Locale.ROOT).orEmpty()
+            val live = liveEntryLang?.lowercase(Locale.ROOT).orEmpty()
+            if (target.isNotEmpty()) {
+                if (target != "en") return target
+                return if (live.isEmpty() || live == "en") "en" else live
+            }
+            return live.ifEmpty { lastLanguage }
+        }
 
         fun from(access: Access): SpacebarLabelController? {
             val updateMethod = access.optionalMethod("spacebarUpdate") ?: return null

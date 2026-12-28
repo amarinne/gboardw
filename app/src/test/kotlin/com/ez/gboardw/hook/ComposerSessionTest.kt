@@ -585,4 +585,75 @@ class ComposerSessionTest {
         assertFalse(session.isNonInsertingControlPress(key('a', FakeKind.UP)))
         assertFalse(session.isNonInsertingControlPress(FakeEvent(FakeKind.PRESS, arrayOf(FakeAction(66, "\n")))))
     }
+
+    @Test fun viToEnTeardownDoesNotInvalidateDeferredToggleCleanup() {
+        val methods = mapOf(
+            "composerAccept" to FakeComposer::class.java.getMethod("accepts", FakeEvent::class.java),
+            "composerDispatch" to FakeComposer::class.java.getMethod("event", FakeEvent::class.java),
+            "composerReset" to FakeComposer::class.java.getMethod("reset"),
+            "composerContext" to FakeComposer::class.java.getMethod("context", FakeReason::class.java),
+            "composerPending" to FakeComposer::class.java.getMethod("pending"),
+            "composerOverride" to FakeComposer::class.java.getMethod("overrides", FakeEvent::class.java),
+            "ownChange" to FakeReasons::class.java.getMethod("own", FakeReason::class.java),
+            "physical" to FakeEvent::class.java.getMethod("physical"),
+            "select" to FakeManager::class.java.getMethod("select", FakeComposer::class.java),
+            "retire" to FakeManager::class.java.getMethod("retire", FakeComposer::class.java),
+            "begin" to FakeCallback::class.java.getMethod("begin"),
+            "compose" to FakeCallback::class.java.getMethod("replace", String::class.java),
+            "commit" to FakeCallback::class.java.getMethod("insert", String::class.java),
+            "clearSuggestions" to FakeCallback::class.java.getMethod("clear"),
+        )
+        val fields = mapOf(
+            "active" to FakeManager::class.java.getField("active"),
+            "callback" to FakeManager::class.java.getField("callback"),
+            "eventKind" to FakeEvent::class.java.getField("kind"),
+            "press" to FakeKind::class.java.getField("PRESS"),
+            "actions" to FakeEvent::class.java.getField("actions"),
+            "modifiers" to FakeEvent::class.java.getField("modifiers"),
+            "code" to FakeAction::class.java.getField("code"),
+            "payload" to FakeAction::class.java.getField("payload"),
+        )
+        val manager = FakeManager()
+        manager.callback.afterBegin = { manager.resetAll() }
+        val guard = InstantToggleGuard()
+        var activeSession: ComposerSession? = null
+        var retiredCallbacksIgnored = 0
+        var activeCallbacksSeen = 0
+        lateinit var created: ComposerSession
+        created = ComposerSession(
+            ime = Any(),
+            manager = manager,
+            access = Access(methods, fields),
+            onStateChange = {
+                if (activeSession !== created) {
+                    retiredCallbacksIgnored++
+                } else {
+                    activeCallbacksSeen++
+                    guard.cancel()
+                }
+            },
+        ) { callbacks ->
+            GuardedHost(object : GuardedHost.Editor by manager.callback {
+                override fun begin() = callbacks.begin()
+            })
+        }
+        activeSession = created
+        for (c in "aas") assertTrue(dispatch(created, manager, key(c)))
+        assertTrue(activeCallbacksSeen > 0)
+
+        // Mirrors EngineHook.performInstantPairToggle(toVi = false) -> endSession() -> toggleGuard.begin(false):
+        // session is cleared before finishForLanguageSwitch()/abandon(), and guard is armed after teardown.
+        guard.cancel()
+        val retiring = activeSession
+        activeSession = null
+        retiring.finishForLanguageSwitch()
+        retiring.abandon()
+        assertTrue("teardown triggers onStateChange callbacks that must be ignored for retired session", retiredCallbacksIgnored > 0)
+
+        val gen = guard.begin(toVi = false)
+        val plan = guard.consume(gen, hadStrip = true, supportsSuggestions = true)
+        assertNotNull("VI -> EN deferred cleanup must survive session teardown", plan)
+        assertTrue(plan!!.syncSpacebarDecorator)
+        assertTrue(plan.handOffHostNextWord)
+    }
 }

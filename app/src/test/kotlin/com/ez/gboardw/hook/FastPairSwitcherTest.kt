@@ -414,5 +414,48 @@ class FastPairSwitcherTest {
             controller.updateLabelText("日本語", isVirtualVi = true, hostLang = "ja"),
         )
         assertEquals("English (US)", controller.savedEnglishLabel)
+
+        // Full EN -> JA -> pending Virtual VI -> EN transition sequence where lastLanguage lags
+        // behind the synchronous host switch:
+        // 1) EN -> JA with lastLanguage="en", targetSwitchLang="ja": outgoing/incoming JA label must NOT poison savedEnLabel.
+        val enToJaHost = SpacebarLabelController.resolveHostLanguage(
+            lastLanguage = "en",
+            targetSwitchLang = "ja",
+            liveEntryLang = "ja",
+        )
+        assertEquals("ja", enToJaHost)
+        assertNull(controller.updateLabelText("日本語", isVirtualVi = false, hostLang = enToJaHost))
+        assertEquals("English (US)", controller.savedEnglishLabel)
+
+        // 2) JA -> pending Virtual VI before host entry flips (liveEntryLang still "ja"): outgoing JA decorator ignored.
+        val jaOutgoing = SpacebarLabelController.resolveHostLanguage(
+            lastLanguage = "ja",
+            targetSwitchLang = "en",
+            liveEntryLang = "ja",
+        )
+        assertEquals("ja", jaOutgoing)
+        assertEquals(
+            SpacebarLabelController.VI_LABEL,
+            controller.updateLabelText("日本語", isVirtualVi = true, hostLang = jaOutgoing),
+        )
+        assertEquals("English (US)", controller.savedEnglishLabel)
+
+        // 3) JA -> pending Virtual VI after host entry flips to "en" (lastLanguage still "ja"):
+        //    incoming English decorator IS captured (even recovering a fresh controller) and replaced with VI_LABEL.
+        val fresh = SpacebarLabelController(
+            updateMethod = DummySpacebarDecorator::class.java.getDeclaredMethod("update"),
+            spacebarField = DummySpacebarDecorator::class.java.getDeclaredField("keyView"),
+        )
+        val jaToVirtualViEn = SpacebarLabelController.resolveHostLanguage(
+            lastLanguage = "ja",
+            targetSwitchLang = "en",
+            liveEntryLang = "en",
+        )
+        assertEquals("en", jaToVirtualViEn)
+        assertEquals(
+            SpacebarLabelController.VI_LABEL,
+            fresh.updateLabelText("English (US)", isVirtualVi = true, hostLang = jaToVirtualViEn),
+        )
+        assertEquals("English (US)", fresh.savedEnglishLabel)
     }
 }
