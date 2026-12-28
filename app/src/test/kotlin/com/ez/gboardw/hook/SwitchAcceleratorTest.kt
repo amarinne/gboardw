@@ -81,6 +81,27 @@ class SwitchAcceleratorTest {
         assertFalse(accel.deferSubtypeSwitch { reported.add("bg") })
     }
 
+    @Test fun offMainSubtypeSwitchCancelsStaleDeferredMainThreadSubtypeSwitch() {
+        val scheduler = FakeScheduler()
+        val accel = SwitchAccelerator(scheduler)
+        val reported = ArrayList<String>()
+
+        // Main thread defers switching to vi-VN.
+        assertTrue(accel.deferSubtypeSwitch { reported.add("vi-VN") })
+        assertTrue(reported.isEmpty())
+
+        // 10ms later an off-main subtype switch bypasses deferral and runs en-US synchronously.
+        scheduler.advanceBy(10L)
+        scheduler.mainThread = false
+        assertFalse(accel.deferSubtypeSwitch { reported.add("en-US") })
+        reported.add("en-US")
+
+        // Advancing past SUBTYPE_DEFER_MS must NOT let the stale deferred vi-VN overwrite en-US.
+        scheduler.mainThread = true
+        scheduler.advanceBy(SwitchAccelerator.SUBTYPE_DEFER_MS + 100L)
+        assertEquals(listOf("en-US"), reported)
+    }
+
     @Test fun moduleUnloadIsNotRegisteredAsOptionalRole() {
         assertFalse("moduleUnload" in HostProfile.optionalRoles)
     }

@@ -62,6 +62,7 @@ internal class NativeCandidateBridge internal constructor(
     private var pendingAfterContext: String = ""
     private var lastPublishedTexts: List<String> = emptyList()
     private var lastPublishedClipLabel: String? = null
+    private var lastPublishedClip: ActiveClipInfo? = null
     private val activeByCandidate = IdentityHashMap<Any, BoundCandidate>()
     private val pasteLock = Any()
     private val activePasteRing = ArrayDeque<Pair<Any, ActiveClipInfo>>(PASTE_RING_CAPACITY)
@@ -104,6 +105,7 @@ internal class NativeCandidateBridge internal constructor(
                 pendingAfterContext = ""
                 lastPublishedTexts = emptyList()
                 lastPublishedClipLabel = null
+                lastPublishedClip = null
                 activeByCandidate.clear()
             }
             isOwningStrip = true
@@ -125,13 +127,15 @@ internal class NativeCandidateBridge internal constructor(
         activeClipLabel: String? = null,
         beforeContext: String = "",
         afterContext: String = "",
+        activeClip: ActiveClipInfo? = null,
     ) {
         val editor = editorOf(ime) ?: run {
             resetOwnershipState()
             return
         }
+        val effectiveClipLabel = activeClipLabel ?: activeClip?.chipLabel
         // An unknown word has no suggestions, but an active clip still needs its paste pill.
-        if (items.isEmpty() && activeClipLabel == null) {
+        if (items.isEmpty() && effectiveClipLabel == null) {
             val (shouldClear, gen) = synchronized(stateLock) {
                 val clearNeeded = stripShown || isOwningStrip
                 val nextGen = ++publishGen
@@ -144,6 +148,7 @@ internal class NativeCandidateBridge internal constructor(
                 pendingAfterContext = afterContext
                 lastPublishedTexts = emptyList()
                 lastPublishedClipLabel = null
+                lastPublishedClip = null
                 activeByCandidate.clear()
                 isOwningStrip = true
                 clearNeeded to nextGen
@@ -163,7 +168,7 @@ internal class NativeCandidateBridge internal constructor(
         val texts = immutableItems.map { it.text }
         val gen: Long = synchronized(stateLock) {
             if (isOwningStrip && stripShown && ime === pendingIme && texts == lastPublishedTexts &&
-                activeClipLabel == lastPublishedClipLabel &&
+                effectiveClipLabel == lastPublishedClipLabel && activeClip == lastPublishedClip &&
                 sourceWord == pendingSourceWord && connection === pendingConnection &&
                 caretOffset == pendingCaretOffset && beforeContext == pendingBeforeContext &&
                 afterContext == pendingAfterContext) {
@@ -188,7 +193,8 @@ internal class NativeCandidateBridge internal constructor(
             if (publishGen == gen) {
                 if (ok) {
                     lastPublishedTexts = texts
-                    lastPublishedClipLabel = activeClipLabel
+                    lastPublishedClipLabel = effectiveClipLabel
+                    lastPublishedClip = activeClip
                     stripShown = true
                 } else {
                     resetOwnershipStateLocked()
@@ -233,9 +239,9 @@ internal class NativeCandidateBridge internal constructor(
      */
     fun releaseOwnershipWithoutHostCall(): Boolean {
         val wasShown = synchronized(stateLock) {
-            val shown = stripShown || isOwningStrip
+            if (!stripShown && !isOwningStrip) return false
             resetOwnershipStateLocked()
-            shown
+            true
         }
         clearPasteCandidates()
         return wasShown
@@ -259,14 +265,14 @@ internal class NativeCandidateBridge internal constructor(
      * languages, deactivating, external caret moves, or clearing an empty field).
      */
     fun clear(ime: Any?) {
-        val (target, wasShown) = synchronized(stateLock) {
+        val target = synchronized(stateLock) {
+            if (!stripShown && !isOwningStrip) return
             val t = ime ?: pendingIme
-            val shown = stripShown || isOwningStrip
             resetOwnershipStateLocked()
-            t to shown
+            t
         }
         clearPasteCandidates()
-        if (wasShown && target != null) {
+        if (target != null) {
             val editor = editorOf(target)
             if (editor != null) {
                 invokeBridge { textCandidatesUpdated.invoke(editor, false) }
@@ -547,6 +553,7 @@ internal class NativeCandidateBridge internal constructor(
         pendingAfterContext = ""
         lastPublishedTexts = emptyList()
         lastPublishedClipLabel = null
+        lastPublishedClip = null
         activeByCandidate.clear()
     }
 

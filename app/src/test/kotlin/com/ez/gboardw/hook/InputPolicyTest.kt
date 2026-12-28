@@ -97,4 +97,41 @@ class InputPolicyTest {
         assertEquals(0, InputPolicy.capsMode("", 0, 0x81 or InputPolicy.CAP_MODE_SENTENCES))
         assertEquals(0, InputPolicy.capsMode("", 0, 0x11 or InputPolicy.CAP_MODE_SENTENCES))
     }
+
+    @Test fun sessionPolicyActionDetectsNoSuggestionsIncognitoAndUnsupportedTransitions() {
+        val normal = 0x00001
+        val noSuggestions = 0x80001
+        val password = 0x00081
+        val noLearn = 0x1000000
+
+        // Unchanged normal field keeps existing session.
+        assertEquals(
+            InputPolicy.SessionPolicyAction.KEEP,
+            InputPolicy.sessionPolicyAction(normal, 0, currentSuggestionsAllowed = true, currentLearningAllowed = true),
+        )
+        // Switching to password/email/URL ends session immediately.
+        assertEquals(
+            InputPolicy.SessionPolicyAction.END,
+            InputPolicy.sessionPolicyAction(password, 0, currentSuggestionsAllowed = true, currentLearningAllowed = true),
+        )
+        // Tightening to NO_SUGGESTIONS or IME_FLAG_NO_PERSONALIZED_LEARNING recreates session with updated flags.
+        assertEquals(
+            InputPolicy.SessionPolicyAction.RECREATE,
+            InputPolicy.sessionPolicyAction(noSuggestions, 0, currentSuggestionsAllowed = true, currentLearningAllowed = true),
+        )
+        assertEquals(
+            InputPolicy.SessionPolicyAction.RECREATE,
+            InputPolicy.sessionPolicyAction(normal, noLearn, currentSuggestionsAllowed = true, currentLearningAllowed = true),
+        )
+        // Once recreated for incognito, subsequent restarts in the same incognito field keep the session.
+        assertEquals(
+            InputPolicy.SessionPolicyAction.KEEP,
+            InputPolicy.sessionPolicyAction(normal, noLearn, currentSuggestionsAllowed = true, currentLearningAllowed = false),
+        )
+        // Leaving incognito back to normal recreates session so learning resumes.
+        assertEquals(
+            InputPolicy.SessionPolicyAction.RECREATE,
+            InputPolicy.sessionPolicyAction(normal, 0, currentSuggestionsAllowed = true, currentLearningAllowed = false),
+        )
+    }
 }

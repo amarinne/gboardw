@@ -1526,4 +1526,89 @@ class StripAndClipboardTest {
         predictor.awaitLoaded()
         assertEquals(listOf("target"), predictor.suggest("", "freshlive", 2).map { it.text })
     }
+
+    @Test fun idleClearAndReleaseDoNotWipeLiveInjectedPastePillOnHostOwnedStrip() {
+        val bridge = fakeBridge()
+        val editor = FakeEditor()
+        val ime = FakeIme(editor)
+        val clip = ActiveClipInfo(
+            fullText = "hello english clip",
+            uri = "",
+            sensitive = false,
+            chipLabel = "${AutoPasteController.CLIP_ICON} hello english clip",
+            contentDesc = "Paste hello english clip",
+            clipId = 42,
+        )
+        val hostWord = FakeCandidate.Builder().apply { text = "hello"; position = 0 }.build()
+        // Host (e.g. English mode or Native VI Delight5 next-word) owns strip; bridge is idle.
+        assertFalse(bridge.isOwningStrip)
+        val augmented = bridge.injectPasteCandidate(listOf(hostWord), null, clip, visibleSlots = 3)!!
+        val pasteCand = augmented[1]
+        assertEquals(clip, bridge.lookupPasteSelection(pasteCand))
+
+        val genBefore = bridge.currentPublishGen
+        // Routine lifecycle refresh (onWindowShown / onStartInputView) calls clear() while idle.
+        bridge.clear(ime)
+        assertFalse(bridge.releaseOwnershipWithoutHostCall())
+        assertEquals("Idle clear must not churn publishGen", genBefore, bridge.currentPublishGen)
+        assertEquals("Idle clear must not kill a live host-strip paste pill", clip, bridge.lookupPasteSelection(pasteCand))
+        assertEquals(0, editor.updateCalls)
+
+        // When GboardW actually owns the strip, clear() hides the strip and clears paste bindings.
+        bridge.publishWord(ime, listOf(SuggestionItem("việt", false)), sourceWord = "viet", activeClipLabel = clip.chipLabel)
+        assertTrue(bridge.isOwningStrip)
+        bridge.clear(ime)
+        assertFalse(bridge.isOwningStrip)
+        assertNull(bridge.lookupPasteSelection(pasteCand))
+    }
+
+    @Test fun publishWordRepublishesWhenNewClipSharesIdenticalLabel() {
+        val bridge = fakeBridge()
+        val editor = FakeEditor()
+        val ime = FakeIme(editor)
+        val items = listOf(SuggestionItem("việt", isNextWord = false))
+        val secret1 = ActiveClipInfo("pass-one", "", sensitive = true, "${AutoPasteController.CLIP_ICON} •••••", "Paste clipboard", clipId = 101)
+        val secret2 = ActiveClipInfo("pass-two", "", sensitive = true, "${AutoPasteController.CLIP_ICON} •••••", "Paste clipboard", clipId = 202)
+
+        bridge.publishWord(ime, items, sourceWord = "viet", caretOffset = 4, activeClipLabel = secret1.chipLabel, activeClip = secret1)
+        assertEquals(1, editor.updateCalls)
+        assertTrue(bridge.handleRequestCandidates(ime, maxCount = 6, activeClip = secret1, visibleSlots = 3))
+        assertEquals(secret1, bridge.lookupPasteSelection(editor.lastAppended.last()))
+
+        // Identical clip must still deduplicate (no redundant redraw).
+        bridge.publishWord(ime, items, sourceWord = "viet", caretOffset = 4, activeClipLabel = secret1.chipLabel, activeClip = secret1)
+        assertEquals(1, editor.updateCalls)
+
+        // New sensitive clip with the exact same "📋 •••••" label MUST republish so the pill binds to secret2.
+        bridge.publishWord(ime, items, sourceWord = "viet", caretOffset = 4, activeClipLabel = secret2.chipLabel, activeClip = secret2)
+        assertEquals(2, editor.updateCalls)
+        assertTrue(bridge.handleRequestCandidates(ime, maxCount = 6, activeClip = secret2, visibleSlots = 3))
+        assertEquals(secret2, bridge.lookupPasteSelection(editor.lastAppended.last()))
+    }
+
+    @Test fun autoPasteControllerDetectsViewMaskedSensitiveClipEvenAfterCacheClear() {
+        val dismissMethod = FakeAutoPasteHelper::class.java.getDeclaredMethod("dismiss", Int::class.javaPrimitiveType)
+        val fakeChipView = Any()
+        val controller = AutoPasteController.from(
+            helperClass = FakeAutoPasteHelper::class.java,
+            dismissMethod = dismissMethod,
+            customViewTextReader = { view -> if (view === fakeChipView) "•••••" else null },
+        )!!
+        val helper = FakeAutoPasteHelper()
+        // ClipItemContent has isSensitive=false, but Gboard's chip view masks it as "•••••".
+        val clip = FakeClipItem(FakeClipContent("my-secret-pass", "", 0, 0, "", 0, isSensitive = false))
+        helper.clips = listOf(clip)
+        helper.chipViews[fakeChipView] = clip
+        controller.trackHelper(helper)
+
+        val info = controller.activeClipInfo()!!
+        assertTrue(info.sensitive)
+
+        // Simulate onFinishInput / onFinishInputView clearing cachedClip before the 2-minute timeout fires.
+        controller.clearCachedClip()
+        assertNull(controller.cachedClipInfo())
+        assertTrue("View-masked clip must remain sensitive after cache clear", controller.isActiveClipSensitive())
+        assertTrue("containsSensitiveClip must also detect view-masked clips", controller.containsSensitiveClip(helper.clips))
+        assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(9, isSensitive = controller.isActiveClipSensitive()))
+    }
 }

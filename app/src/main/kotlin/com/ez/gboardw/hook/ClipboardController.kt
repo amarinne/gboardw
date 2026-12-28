@@ -209,6 +209,7 @@ internal class AutoPasteController internal constructor(
     private val proactiveSuggestionsField: Field,
     private val mapFields: List<Field>,
     private val plainTextSetField: Field?,
+    private val customViewTextReader: ((Any) -> String?)? = null,
 ) {
     @Volatile private var activeHelperRef: WeakReference<Any>? = null
     @Volatile private var cachedAccessor: Pair<Class<*>, ClipContentAccessor>? = null
@@ -242,11 +243,29 @@ internal class AutoPasteController internal constructor(
 
     fun containsSensitiveClip(items: List<*>?): Boolean {
         if (items.isNullOrEmpty()) return false
+        val helper = activeHelperRef?.get()
         for (item in items) {
             if (item == null) continue
-            if (accessorFor(item.javaClass).read(item).isSensitive) return true
+            val content = accessorFor(item.javaClass).read(item)
+            if (content.isSensitive) return true
+            if (helper != null && isClipViewMasked(helper, item, content.text)) return true
         }
         return false
+    }
+
+    private fun readChipViewText(helper: Any, targetClip: Any): String {
+        val reader = customViewTextReader
+        if (reader != null) {
+            val key = findPrimaryChipKey(helper, targetClip, requireAndroidView = false) ?: return ""
+            return runCatching { reader(key) }.getOrNull().orEmpty()
+        }
+        val primaryView = findPrimaryChipView(helper, targetClip) ?: return ""
+        return findFirstTextViewText(primaryView).orEmpty()
+    }
+
+    private fun isClipViewMasked(helper: Any, targetClip: Any, contentText: String): Boolean {
+        val viewText = readChipViewText(helper, targetClip)
+        return viewText.isNotEmpty() && isMaskedText(viewText) && viewText != contentText
     }
 
     fun activeClipInfo(fieldToken: Any? = null): ActiveClipInfo? {
@@ -261,8 +280,7 @@ internal class AutoPasteController internal constructor(
 
         val accessor = accessorFor(firstClip.javaClass)
         val content = accessor.read(firstClip)
-        val primaryView = findPrimaryChipView(helper, firstClip)
-        val viewText = primaryView?.let(::findFirstTextViewText).orEmpty()
+        val viewText = readChipViewText(helper, firstClip)
 
         val maskedByView = viewText.isNotEmpty() && isMaskedText(viewText) && viewText != content.text
         val sensitive = maskedByView || content.isSensitive
@@ -387,13 +405,16 @@ internal class AutoPasteController internal constructor(
         }
     }
 
-    private fun findPrimaryChipView(helper: Any, targetClip: Any): View? {
+    private fun findPrimaryChipView(helper: Any, targetClip: Any): View? =
+        findPrimaryChipKey(helper, targetClip, requireAndroidView = true) as? View
+
+    private fun findPrimaryChipKey(helper: Any, targetClip: Any, requireAndroidView: Boolean): Any? {
         val plainTextViews = runCatching { plainTextSetField?.get(helper) as? Set<*> }.getOrNull()
-        var fallback: View? = null
+        var fallback: Any? = null
         for (field in mapFields) {
             val map = runCatching { field.get(helper) as? Map<*, *> }.getOrNull() ?: continue
             for ((k, v) in map) {
-                if (k is View && v === targetClip) {
+                if (k != null && (!requireAndroidView || k is View) && v === targetClip) {
                     if (plainTextViews == null || !plainTextViews.contains(k)) {
                         return k
                     }
@@ -455,7 +476,11 @@ internal class AutoPasteController internal constructor(
             return value.substring(0, cut).trimEnd()
         }
 
-        fun from(helperClass: Class<*>, dismissMethod: Method? = null): AutoPasteController? = runCatching {
+        internal fun from(
+            helperClass: Class<*>,
+            dismissMethod: Method? = null,
+            customViewTextReader: ((Any) -> String?)? = null,
+        ): AutoPasteController? = runCatching {
             val priorityField = helperClass.declaredFields.single { f ->
                 !Modifier.isStatic(f.modifiers) && f.type.isEnum &&
                     f.type.enumConstants?.any { (it as Enum<*>).name == "PREEMPTIVE_WITH_SUPPRESSION" } == true &&
@@ -505,6 +530,7 @@ internal class AutoPasteController internal constructor(
                 proactiveSuggestionsField = proactiveField,
                 mapFields = mapFields,
                 plainTextSetField = plainTextSetField,
+                customViewTextReader = customViewTextReader,
             )
         }.getOrNull()
     }

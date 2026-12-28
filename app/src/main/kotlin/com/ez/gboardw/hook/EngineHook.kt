@@ -113,7 +113,8 @@ class EngineHook : XposedModule() {
     private val hostSwitch = HostSwitchScope()
     private var lastCommittedWord = ""
     private var stripSyncGen = 0L
-    private var toggleGen = 0L
+    private val toggleGuard = InstantToggleGuard()
+    private val switchLoaderGate = LanguageSwitchLoaderGate()
     private var deferredStripRunnable: Runnable? = null
     private var deferredToggleRunnable: Runnable? = null
     private var pendingExplicitViToEnSwitch = false
@@ -188,8 +189,29 @@ class EngineHook : XposedModule() {
                         if (!ClipPrivacyPolicy.allowsCapture(editor)) {
                             autoPaste?.clearCachedClip()
                         }
-                        if (!InputPolicy.supportsField(editor.inputType) && session != null) {
-                            endSession(finish = false)
+                        val cur = session
+                        if (cur != null) {
+                            when (InputPolicy.sessionPolicyAction(
+                                inputType = editor.inputType,
+                                imeOptions = editor.imeOptions,
+                                currentSuggestionsAllowed = cur.suggestionsAllowed,
+                                currentLearningAllowed = cur.learningAllowed,
+                            )) {
+                                InputPolicy.SessionPolicyAction.END -> endSession(finish = false)
+                                InputPolicy.SessionPolicyAction.RECREATE -> {
+                                    val ime = cur.ime
+                                    val access = installedAccess
+                                    val mgrField = managerFieldRef
+                                    endSession(finish = false)
+                                    if (isEffectivelyVi() && access != null && mgrField != null) {
+                                        val nextSuggestions = InputPolicy.supportsSuggestions(editor.inputType)
+                                        val nextLearning = InputPolicy.supportsLearning(editor.inputType, editor.imeOptions)
+                                        session = createSessionFor(ime, access, mgrField, nextSuggestions, nextLearning)
+                                        scheduleStripRefresh()
+                                    }
+                                }
+                                InputPolicy.SessionPolicyAction.KEEP -> Unit
+                            }
                         }
                     }
                 }
@@ -229,7 +251,7 @@ class EngineHook : XposedModule() {
             hook(InputMethodService::class.java.getDeclaredMethod("onWindowHidden")).intercept { chain ->
                 runCatching {
                     languagePopup?.dismiss()
-                    stripBar?.clearLanguageLoading()
+                    clearLanguageLoadingOnMain()
                 }
                 chain.proceed()
             }
@@ -242,7 +264,7 @@ class EngineHook : XposedModule() {
                     cancelDeferredToggle()
                     cancelDeferredStripSync()
                     languagePopup?.dismiss()
-                    stripBar?.clearLanguageLoading()
+                    clearLanguageLoadingOnMain()
                     autoPaste?.clearCachedClip()
                     lastCommittedWord = ""
                     predictor?.flushAsync()
@@ -263,6 +285,26 @@ class EngineHook : XposedModule() {
     private fun ensureStripBar(): SuggestionStripBar {
         stripBar?.let { return it }
         return SuggestionStripBar().also { stripBar = it }
+    }
+
+    private fun clearLanguageLoadingOnMain() {
+        switchLoaderGate.markSettled()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stripBar?.clearLanguageLoading()
+        } else {
+            mainHandler?.post { stripBar?.clearLanguageLoading() }
+        }
+    }
+
+    private fun scheduleLanguageLoadingIfPending(token: Long) {
+        if (!switchLoaderGate.isPending(token)) return
+        mainHandler?.post {
+            if (!switchLoaderGate.isPending(token)) return@post
+            runCatching {
+                tryAttachStrip(imsRef?.get(), lastInputViewRef?.get())
+                ensureStripBar().showLanguageLoading(delayMs = 90L)
+            }
+        }
     }
 
     private fun isEffectivelyVi(): Boolean =
@@ -297,16 +339,12 @@ class EngineHook : XposedModule() {
             switcherProvider = { languageSwitcher },
             activeLanguageProvider = { fastPair.effectiveLanguage(liveHostLanguage(languageSwitcher)) },
             onSwitching = { option ->
+                val loaderToken = switchLoaderGate.begin()
                 if (option.langTag != "vi") {
                     val explicitViToEn = isEffectivelyVi() && option.langTag == "en"
                     runCatching { endSession(finish = true, finishForSwitch = explicitViToEn) }
                 }
-                mainHandler?.post {
-                    runCatching {
-                        tryAttachStrip(imsRef?.get(), lastInputViewRef?.get())
-                        ensureStripBar().showLanguageLoading(delayMs = 90L)
-                    }
-                }
+                scheduleLanguageLoadingIfPending(loaderToken)
             },
             onSwitched = { scheduleStripRefresh() },
             onSelectOption = { chosen, options ->
@@ -319,6 +357,7 @@ class EngineHook : XposedModule() {
                     executePairTransaction(tx, switcher, showLoader = true, liveHostLang = liveHostLang)
                 }
             },
+            loaderGate = switchLoaderGate,
         ).also { languagePopup = it }
     }
 
@@ -364,15 +403,33 @@ class EngineHook : XposedModule() {
     }
 
     private fun cancelDeferredToggle() {
-        toggleGen++
+        toggleGuard.cancel()
         deferredToggleRunnable?.let { mainHandler?.removeCallbacks(it) }
         deferredToggleRunnable = null
+    }
+
+    /**
+     * Classifies a host LatinIme.handle() event when no ComposerSession is active (English mode):
+     * returns null for non-PRESS phases or Globe (-10011), true for non-inserting controls (Shift/Caps),
+     * and false for real key presses.
+     */
+    private fun classifyHostKeyPress(event: Any?, access: Access?): Boolean? {
+        if (event == null || access == null) return null
+        return runCatching {
+            val kind = access.field("eventKind").get(event)
+            if (kind !== access.field("press").get(null)) return null
+            val actions = access.field("actions").get(event) as? Array<*> ?: return false
+            val action = actions.singleOrNull() ?: return false
+            val code = access.field("code").getInt(action)
+            if (code == GlobeThrottlePolicy.GLOBE_KEY_CODE) return null
+            InputPolicy.isNonInsertingControl(code)
+        }.getOrNull()
     }
 
     private fun performInstantPairToggle(toVi: Boolean, liveHostLang: String = lastLanguage) {
         val startNs = System.nanoTime()
         cancelDeferredToggle()
-        val gen = toggleGen
+        val gen = toggleGuard.begin(toVi)
         if (lastLanguage.isEmpty() && liveHostLang == "en") {
             lastLanguage = "en"
         }
@@ -400,23 +457,26 @@ class EngineHook : XposedModule() {
             val execBefore = session?.executions ?: 0
             val task = Runnable {
                 deferredToggleRunnable = null
-                if (gen != toggleGen || !enabled || !isVirtualViActive()) return@Runnable
+                val plan = toggleGuard.consume(gen, hadStrip = false, supportsSuggestions = false) ?: return@Runnable
+                if (!enabled || !isVirtualViActive()) return@Runnable
                 val curSession = session
                 if (ime != null && activeImeRef?.get() !== ime && curSession?.ime !== ime) return@Runnable
                 if (capturedEditor != null && liveEditorInfo() !== capturedEditor) return@Runnable
                 val liveConn = runCatching { imsRef?.get()?.currentInputConnection }.getOrNull()
                 if (capturedConn != null && liveConn !== capturedConn) return@Runnable
                 val userTyped = curSession != null && curSession.executions != execBefore
-                if (!userTyped) {
+                if (!userTyped && plan.finishComposing) {
                     runCatching { liveConn?.finishComposingText() }
-                    if (ime != null) {
+                    if (plan.resetHostContext && ime != null) {
                         nativeCandidates?.resetHostInputContext(ime)
                     }
                 }
-                if (curSession != null && curSession.ime === ime) {
-                    curSession.refreshBeforeFromEditor()
+                if (plan.refreshBeforeAndStrip) {
+                    if (curSession != null && curSession.ime === ime) {
+                        curSession.refreshBeforeFromEditor()
+                    }
+                    refreshStripNow(triggerHostNextWord = false)
                 }
-                refreshStripNow(triggerHostNextWord = false)
             }
             deferredToggleRunnable = task
             mainHandler?.post(task)
@@ -430,18 +490,25 @@ class EngineHook : XposedModule() {
                 nativeCandidates?.releaseOwnershipWithoutHostCall() ?: false
             }
             spacebarController?.applyLabelFast(isVirtualVi = false, fallbackRoot = lastInputViewRef?.get())
+            val supportsSuggestions = capturedEditor != null && InputPolicy.supportsSuggestions(capturedEditor.inputType)
             val task = Runnable {
                 deferredToggleRunnable = null
-                if (gen != toggleGen || !enabled || isVirtualViActive()) return@Runnable
+                val plan = toggleGuard.consume(gen, hadStrip = hadStrip, supportsSuggestions = supportsSuggestions)
+                    ?: return@Runnable
+                if (!enabled || isVirtualViActive()) return@Runnable
                 if (ime != null && activeImeRef?.get() !== ime) return@Runnable
                 if (capturedEditor != null && liveEditorInfo() !== capturedEditor) return@Runnable
                 val liveConn = runCatching { imsRef?.get()?.currentInputConnection }.getOrNull()
                 if (capturedConn != null && liveConn !== capturedConn) return@Runnable
-                spacebarController?.syncDecoratorAfterEnRestore(lastInputViewRef?.get())
-                if (ime != null && capturedEditor != null && InputPolicy.supportsSuggestions(capturedEditor.inputType)) {
-                    nativeCandidates?.handOffToHostNextWord(ime)
-                } else if (hadStrip && ime != null) {
-                    nativeCandidates?.clearForce(ime)
+                if (plan.syncSpacebarDecorator) {
+                    spacebarController?.syncDecoratorAfterEnRestore(lastInputViewRef?.get())
+                }
+                if (ime != null) {
+                    if (plan.handOffHostNextWord) {
+                        nativeCandidates?.handOffToHostNextWord(ime)
+                    } else if (plan.clearStripForce) {
+                        nativeCandidates?.clearForce(ime)
+                    }
                 }
             }
             deferredToggleRunnable = task
@@ -471,6 +538,7 @@ class EngineHook : XposedModule() {
             val explicitViToEn = wasVi && action.option.langTag == "en"
             // Never destroy/abandon the active ComposerSession BEFORE switchTo() succeeds.
             fastPair.commit(tx)
+            val loaderToken = switchLoaderGate.begin()
             val switched = try {
                 pendingExplicitViToEnSwitch = explicitViToEn
                 switcher.switchTo(action.option.entry)
@@ -486,12 +554,7 @@ class EngineHook : XposedModule() {
                 }
                 persistPairStateAsync()
                 if (showLoader) {
-                    mainHandler?.post {
-                        runCatching {
-                            tryAttachStrip(imsRef?.get(), lastInputViewRef?.get())
-                            ensureStripBar().showLanguageLoading(delayMs = 90L)
-                        }
-                    }
+                    scheduleLanguageLoadingIfPending(loaderToken)
                 }
                 scheduleStripRefresh()
                 PairOutcome.Handled
@@ -659,6 +722,7 @@ class EngineHook : XposedModule() {
             activeClipLabel = clip?.chipLabel,
             beforeContext = active.lastBefore(),
             afterContext = active.lastAfter(),
+            activeClip = clip,
         )
     }
 
@@ -699,6 +763,7 @@ class EngineHook : XposedModule() {
                     activeClipLabel = clip?.chipLabel,
                     beforeContext = active.lastBefore(),
                     afterContext = active.lastAfter(),
+                    activeClip = clip,
                 )
             } else {
                 lastCommittedWord = ""
@@ -886,12 +951,15 @@ class EngineHook : XposedModule() {
                 val prefs = deCtx.getSharedPreferences("${context.packageName}_preferences", Context.MODE_PRIVATE)
                 val editor = prefs.edit()
                 var changed = false
-                if (!prefs.contains("clipboard_opt_in")) {
+                val clipboardOptIn = if (!prefs.contains("clipboard_opt_in")) {
                     editor.putBoolean("clipboard_opt_in", true)
                     editor.putBoolean("clipboard_opt_in_dialog_shown", true)
                     changed = true
+                    true
+                } else {
+                    prefs.getBoolean("clipboard_opt_in", true)
                 }
-                if (prefs.getLong("clipboard_unpinned_item_threshold_time", 0L) != 0L) {
+                if (clipboardOptIn && prefs.getLong("clipboard_unpinned_item_threshold_time", 0L) != 0L) {
                     editor.putLong("clipboard_unpinned_item_threshold_time", 0L)
                     changed = true
                 }
@@ -937,7 +1005,7 @@ class EngineHook : XposedModule() {
                         spacebarController?.applyLabel(isVirtualVi = false, fallbackRoot = lastInputViewRef?.get())
                     }
                     resultData = "Saved; reactivate the field to apply"
-                } else {
+                } else if (intent.action == DIAGNOSTIC) {
                     val active = session
                     val reads = totalReads + (active?.reads ?: 0)
                     val execs = totalExecutions + (active?.executions ?: 0)
@@ -1107,6 +1175,7 @@ class EngineHook : XposedModule() {
                         if (lang != "vi") {
                             switchAccelerator?.cancelPendingViDecoderReset()
                         }
+                        switchLoaderGate.markSettled()
                         mainHandler?.post {
                             stripBar?.clearLanguageLoading()
                             if (isVirtualViActive()) {
@@ -1156,7 +1225,9 @@ class EngineHook : XposedModule() {
                     runCatching {
                         if (event != null) {
                             if (current.isPress(event)) {
-                                cancelDeferredToggle()
+                                if (toggleGuard.onUserKeyPress(current.isNonInsertingControlPress(event))) {
+                                    cancelDeferredToggle()
+                                }
                             }
                             if (isBsPress) {
                                 lastHostCandidateTapMs = 0L
@@ -1179,6 +1250,11 @@ class EngineHook : XposedModule() {
                             }
                         }
                     }.onFailure { failSession(it) }
+                } else if (current == null && ime != null && activeImeRef?.get() === ime && deferredToggleRunnable != null) {
+                    val isControl = classifyHostKeyPress(event, installedAccess)
+                    if (isControl != null && toggleGuard.onUserKeyPress(isControl)) {
+                        cancelDeferredToggle()
+                    }
                 }
                 if (!handled && current != null && current.ime === ime &&
                     switchAccelerator?.isViDecoderResetPending == true &&
@@ -1316,7 +1392,7 @@ class EngineHook : XposedModule() {
                                 hostSwitch.clearNext()
                                 // The host may be killed before another toggle, so save the cleared mode now.
                                 if (fastPair.onHostActivated(targetLang, target)) persistPairStateAsync()
-                                mainHandler?.post { stripBar?.clearLanguageLoading() }
+                                clearLanguageLoadingOnMain()
                             }
                         }
                     }

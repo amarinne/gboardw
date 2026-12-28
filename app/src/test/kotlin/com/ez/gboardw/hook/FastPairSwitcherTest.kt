@@ -279,4 +279,140 @@ class FastPairSwitcherTest {
         assertFalse(live.onHostActivated("ja", "entry-ja"))
         assertFalse(live.onHostActivated("ko", "entry-ko"))
     }
+
+    @Test
+    fun multiVariantViAllowsSelectingSecondaryViLayoutFromVirtualVi() {
+        val viTelex = LanguageOption(entry = "entry-vi-telex", code = "VI", sublabel = "Việt", langTag = "vi", isActive = false)
+        val viVni = LanguageOption(entry = "entry-vi-vni", code = "VI", sublabel = "VNI", langTag = "vi", isActive = false)
+        val options = listOf(en, viTelex, viVni, ja)
+
+        val switcher = FastPairSwitcher()
+        switcher.onHostActivated("en", en.entry)
+
+        // User explicitly selects secondary VI (VNI) from popup.
+        assertEquals(
+            PairAction.SwitchHost(viVni),
+            switcher.onPopupSelect(enabled = true, hostLang = "en", chosen = viVni, options = options, currentEntry = en.entry),
+        )
+        switcher.onHostActivated("vi", viVni.entry)
+
+        // Short-tap Globe returns to EN, then another short-tap enters Virtual VI (Telex).
+        assertEquals(
+            PairAction.SwitchHost(en),
+            switcher.executeGlobeShortTap(enabled = true, hostLang = "vi", options = options, currentEntry = viVni.entry) { true },
+        )
+        switcher.onHostActivated("en", en.entry)
+        assertEquals(
+            PairAction.InstantToggle(toVi = true),
+            switcher.executeGlobeShortTap(enabled = true, hostLang = "en", options = options, currentEntry = en.entry) { true },
+        )
+        assertTrue(switcher.virtualViMode)
+
+        // From Virtual VI, tapping primary VI (Telex) is NoOp, while explicitly picking VNI MUST SwitchHost(viVni).
+        assertEquals(
+            PairAction.NoOp,
+            switcher.onPopupSelect(enabled = true, hostLang = "en", chosen = viTelex, options = options, currentEntry = en.entry),
+        )
+        assertEquals(
+            PairAction.SwitchHost(viVni),
+            switcher.onPopupSelect(enabled = true, hostLang = "en", chosen = viVni, options = options, currentEntry = en.entry),
+        )
+    }
+
+    @Test
+    fun languageSwitchLoaderGateSuppressesLoaderWhenHostSwitchSettlesSynchronously() {
+        val gate = LanguageSwitchLoaderGate()
+        var loaderCalls = 0
+
+        // Synchronous switchTo() settles inside switchCall (e.g. non-Latin onSettled or sync LatinIme.activate).
+        assertTrue(gate.runSwitch(
+            switchCall = { gate.markSettled(); true },
+            onStillPending = { loaderCalls++ },
+        ))
+        assertEquals("Synchronously settled switch must never schedule a stale 1.8s loader", 0, loaderCalls)
+
+        // Asynchronous switchTo() stays pending until markSettled() arrives.
+        var capturedToken = -1L
+        assertTrue(gate.runSwitch(
+            switchCall = { true },
+            onStillPending = { token -> capturedToken = token; loaderCalls++ },
+        ))
+        assertEquals(1, loaderCalls)
+        assertTrue(gate.isPending(capturedToken))
+        gate.markSettled()
+        assertFalse(gate.isPending(capturedToken))
+
+        // Failed switchTo() never schedules loader.
+        assertFalse(gate.runSwitch(
+            switchCall = { false },
+            onStillPending = { loaderCalls++ },
+        ))
+        assertEquals(1, loaderCalls)
+    }
+
+    @Test
+    fun instantToggleGuardProtectsBurstEnglishTypingAndShiftAfterToggle() {
+        val guard = InstantToggleGuard()
+
+        // VI -> EN followed immediately by English letter 't': must NOT resetInputContext or clearForce.
+        val g1 = guard.begin(toVi = false)
+        assertFalse(guard.onUserKeyPress(isNonInsertingControl = false))
+        val p1 = guard.consume(g1, hadStrip = true, supportsSuggestions = true)!!
+        assertTrue(p1.syncSpacebarDecorator)
+        assertFalse("Must not handOffToHostNextWord over live EN typing", p1.handOffHostNextWord)
+        assertFalse("Must not clearForce over live EN typing", p1.clearStripForce)
+
+        // VI -> EN followed by manual Shift tap: preserve manual Shift (no resetInputContext), clear stale VI strip.
+        val g2 = guard.begin(toVi = false)
+        assertFalse(guard.onUserKeyPress(isNonInsertingControl = true))
+        val p2 = guard.consume(g2, hadStrip = true, supportsSuggestions = true)!!
+        assertTrue(p2.syncSpacebarDecorator)
+        assertFalse("Must not resetInputContext and clear user's manual Shift", p2.handOffHostNextWord)
+        assertTrue("Should clear stale VI strip via clearForce without resetting Shift", p2.clearStripForce)
+
+        // VI -> EN with no burst keystroke: normal handoff to Delight5 EN next-word.
+        val g3 = guard.begin(toVi = false)
+        val p3 = guard.consume(g3, hadStrip = true, supportsSuggestions = true)!!
+        assertTrue(p3.syncSpacebarDecorator)
+        assertTrue(p3.handOffHostNextWord)
+        assertFalse(p3.clearStripForce)
+
+        // EN -> VI followed by Shift tap: must NOT cancel finishComposing/strip refresh, but skip resetHostContext.
+        val g4 = guard.begin(toVi = true)
+        assertFalse("Shift must not cancel EN->VI deferred cleanup", guard.onUserKeyPress(isNonInsertingControl = true))
+        val p4 = guard.consume(g4, hadStrip = false, supportsSuggestions = true)!!
+        assertTrue(p4.finishComposing)
+        assertTrue(p4.refreshBeforeAndStrip)
+        assertFalse("Must preserve manual Shift after EN->VI toggle", p4.resetHostContext)
+
+        // EN -> VI followed by real letter press: cancels deferred cleanup immediately.
+        val g5 = guard.begin(toVi = true)
+        assertTrue(guard.onUserKeyPress(isNonInsertingControl = false))
+        assertNull(guard.consume(g5, hadStrip = false, supportsSuggestions = true))
+    }
+
+    @Suppress("unused")
+    private class DummySpacebarDecorator {
+        @JvmField var keyView: Any? = null
+        fun update() {}
+    }
+
+    @Test
+    fun spacebarLabelControllerDoesNotPoisonSavedEnglishLabelFromNonEnglishHost() {
+        val controller = SpacebarLabelController(
+            updateMethod = DummySpacebarDecorator::class.java.getDeclaredMethod("update"),
+            spacebarField = DummySpacebarDecorator::class.java.getDeclaredField("keyView"),
+        )
+        // Normal English label captured when hostLang == "en".
+        assertNull(controller.updateLabelText("English (US)", isVirtualVi = false, hostLang = "en"))
+        assertEquals("English (US)", controller.savedEnglishLabel)
+
+        // Transitioning from JA -> pending Virtual VI while hostLang is still "ja" must NEVER
+        // overwrite savedEnglishLabel with "日本語".
+        assertEquals(
+            SpacebarLabelController.VI_LABEL,
+            controller.updateLabelText("日本語", isVirtualVi = true, hostLang = "ja"),
+        )
+        assertEquals("English (US)", controller.savedEnglishLabel)
+    }
 }

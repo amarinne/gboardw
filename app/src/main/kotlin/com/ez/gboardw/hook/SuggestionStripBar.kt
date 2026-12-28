@@ -275,3 +275,31 @@ internal class SuggestionStripBar {
         private const val LOADING_SAFETY_TIMEOUT_MS = 1_800L
     }
 }
+
+/**
+ * Coordinates host language switch settlement against delayed loading indicators so a switch
+ * that already settled synchronously inside `setCurrentEntry` never posts a stale 1.8 s
+ * loading bar on an idle keyboard.
+ */
+internal class LanguageSwitchLoaderGate {
+    private val lock = Any()
+    @Volatile private var settledGen = 0L
+
+    fun begin(): Long = synchronized(lock) { settledGen }
+
+    fun markSettled(): Long = synchronized(lock) { ++settledGen }
+
+    fun isPending(token: Long): Boolean = synchronized(lock) { settledGen == token }
+
+    inline fun runSwitch(
+        switchCall: () -> Boolean,
+        onStillPending: (Long) -> Unit,
+    ): Boolean {
+        val token = begin()
+        val switched = switchCall()
+        if (switched && isPending(token)) {
+            onStillPending(token)
+        }
+        return switched
+    }
+}

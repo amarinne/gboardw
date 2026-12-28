@@ -573,4 +573,16 @@ class ComposerSessionTest {
         assertTrue(session.failureReason.isNotEmpty())
         assertFalse(session.commitSeparatorAfterHostWord(space))
     }
+
+    @Test fun nonInsertingControlPressDistinguishesShiftAndCapsFromInsertingKeys() {
+        val (session, _) = fixture()
+        for (code in listOf(59, 60, 115)) {
+            val ctrl = FakeEvent(FakeKind.PRESS, arrayOf(FakeAction(code, null)))
+            assertTrue(session.isPress(ctrl))
+            assertTrue(session.isNonInsertingControlPress(ctrl))
+        }
+        assertFalse(session.isNonInsertingControlPress(key('a')))
+        assertFalse(session.isNonInsertingControlPress(key('a', FakeKind.UP)))
+        assertFalse(session.isNonInsertingControlPress(FakeEvent(FakeKind.PRESS, arrayOf(FakeAction(66, "\n")))))
+    }
 }

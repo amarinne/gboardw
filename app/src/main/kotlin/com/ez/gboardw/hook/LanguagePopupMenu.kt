@@ -35,6 +35,7 @@ internal class LanguagePopupMenu(
     private val onSwitching: (LanguageOption) -> Unit,
     private val onSwitched: () -> Unit,
     private val onSelectOption: ((LanguageOption, List<LanguageOption>) -> PairOutcome)? = null,
+    private val loaderGate: LanguageSwitchLoaderGate? = null,
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private var globeIdsResolved = false
@@ -375,10 +376,24 @@ internal class LanguagePopupMenu(
                 PairOutcome.Passthrough -> { /* fall through to stock switch below */ }
             }
         }
-        if (switcher.switchTo(option.entry)) {
-            if (!option.isActive) {
+        val gate = loaderGate
+        val switched = if (gate != null) {
+            gate.runSwitch(
+                switchCall = { switcher.switchTo(option.entry) },
+                onStillPending = {
+                    if (!option.isActive) {
+                        onSwitching(option)
+                    }
+                },
+            )
+        } else {
+            val ok = switcher.switchTo(option.entry)
+            if (ok && !option.isActive) {
                 onSwitching(option)
             }
+            ok
+        }
+        if (switched) {
             onSwitched()
         }
     }

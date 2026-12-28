@@ -138,6 +138,28 @@ internal object InputPolicy {
     fun supportsLearning(inputType: Int, imeOptions: Int = 0): Boolean =
         supportsSuggestions(inputType) && (imeOptions and FLAG_NO_PERSONALIZED_LEARNING) == 0
 
+    internal enum class SessionPolicyAction { KEEP, END, RECREATE }
+
+    /**
+     * Decides how an active ComposerSession must react when `onStartInput` delivers updated
+     * EditorInfo flags (e.g. `restartInput` toggling password, NO_SUGGESTIONS, or incognito).
+     */
+    internal fun sessionPolicyAction(
+        inputType: Int,
+        imeOptions: Int,
+        currentSuggestionsAllowed: Boolean,
+        currentLearningAllowed: Boolean,
+    ): SessionPolicyAction {
+        if (!supportsField(inputType)) return SessionPolicyAction.END
+        val nextSuggestions = supportsSuggestions(inputType)
+        val nextLearning = supportsLearning(inputType, imeOptions)
+        return if (nextSuggestions != currentSuggestionsAllowed || nextLearning != currentLearningAllowed) {
+            SessionPolicyAction.RECREATE
+        } else {
+            SessionPolicyAction.KEEP
+        }
+    }
+
     fun key(physical: Boolean, modifiers: Int, actions: List<Pair<Int, Any?>>): Char? {
         if (actions.size != 1) return null
         val (code, payload) = actions[0]

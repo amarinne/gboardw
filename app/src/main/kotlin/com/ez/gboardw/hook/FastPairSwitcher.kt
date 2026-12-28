@@ -167,8 +167,14 @@ internal class FastPairSwitcher {
             }
             "vi" -> {
                 // Host started on native ime_vietnamese: move once to EN host so all subsequent
-                // EN <-> VI toggles stay instant in-place.
-                val rememberedVi = if (currentEntry != null) currentEntry else lastViEntry ?: firstVi.entry
+                // EN <-> VI toggles stay instant in-place. Keep primary VI identity when multi-VI
+                // layouts (e.g. Telex + VNI) are enabled so Virtual VI stays anchored to primary VI.
+                val multiVi = options.count { it.langTag == "vi" } > 1
+                val rememberedVi = when {
+                    multiVi -> firstVi.entry
+                    currentEntry != null -> currentEntry
+                    else -> lastViEntry ?: firstVi.entry
+                }
                 SwitchTransaction(
                     action = PairAction.SwitchHost(enOpt),
                     nextVirtualViMode = false,
@@ -253,7 +259,7 @@ internal class FastPairSwitcher {
         return when (chosen.langTag) {
             "vi" -> when (hostLang) {
                 "en" -> {
-                    val activeVirtualVi = lastViEntry ?: primaryVi?.entry
+                    val activeVirtualVi = if (multiVi) primaryVi?.entry else (lastViEntry ?: primaryVi?.entry)
                     if (!isViOnEnHost()) {
                         val rememberedEn = if (currentEntry != null) currentEntry else lastEnEntry ?: enOpt!!.entry
                         if (!multiVi || chosen.entry == activeVirtualVi) {
@@ -268,6 +274,8 @@ internal class FastPairSwitcher {
                             )
                         } else {
                             // User explicitly picked a distinct secondary VI variant (e.g. VNI vs Telex).
+                            // Do not overwrite lastViEntry with the secondary variant so Virtual VI
+                            // stays anchored to the primary Telex entry.
                             SwitchTransaction(
                                 action = PairAction.SwitchHost(chosen),
                                 nextVirtualViMode = false,
@@ -275,7 +283,7 @@ internal class FastPairSwitcher {
                                 nextPendingVirtualViOnEnActivate = null,
                                 incrementToggles = false,
                                 nextLastEnEntry = rememberedEn,
-                                nextLastViEntry = chosen.entry,
+                                nextLastViEntry = lastViEntry ?: primaryVi?.entry,
                             )
                         }
                     } else if (multiVi && chosen.entry != activeVirtualVi) {
@@ -286,7 +294,7 @@ internal class FastPairSwitcher {
                             nextPendingVirtualViOnEnActivate = null,
                             incrementToggles = false,
                             nextLastEnEntry = lastEnEntry,
-                            nextLastViEntry = chosen.entry,
+                            nextLastViEntry = lastViEntry ?: primaryVi?.entry,
                         )
                     } else {
                         noChange(PairAction.NoOp)
@@ -302,13 +310,13 @@ internal class FastPairSwitcher {
                         nextPendingVirtualViOnEnActivate = null,
                         incrementToggles = false,
                         nextLastEnEntry = lastEnEntry,
-                        nextLastViEntry = chosen.entry,
+                        nextLastViEntry = if (multiVi) (lastViEntry ?: primaryVi?.entry) else chosen.entry,
                     )
                 }
                 else -> {
                     // Load EN host directly in virtual VI mode for the primary VI variant,
                     // or switch host directly for a distinct secondary VI variant.
-                    val primaryEntry = lastViEntry ?: primaryVi?.entry
+                    val primaryEntry = if (multiVi) primaryVi?.entry else (lastViEntry ?: primaryVi?.entry)
                     if (multiVi && chosen.entry != primaryEntry) {
                         SwitchTransaction(
                             action = PairAction.SwitchHost(chosen),
@@ -317,7 +325,7 @@ internal class FastPairSwitcher {
                             nextPendingVirtualViOnEnActivate = null,
                             incrementToggles = false,
                             nextLastEnEntry = lastEnEntry,
-                            nextLastViEntry = chosen.entry,
+                            nextLastViEntry = lastViEntry ?: primaryVi?.entry,
                         )
                     } else {
                         SwitchTransaction(
@@ -486,7 +494,7 @@ internal class FastPairSwitcher {
             pendingVirtualViOnEnActivate = null
             if (hostLang == "vi") {
                 lastPairWasVi = true
-                if (currentEntry != null) {
+                if (currentEntry != null && lastViEntry == null) {
                     lastViEntry = currentEntry
                 }
             }
@@ -542,25 +550,27 @@ internal class SpacebarLabelController(
     private var spacePosId = 0
     private var inSelfUpdate = false
 
+    internal val savedEnglishLabel: String get() = savedEnLabel
+
+    internal fun updateLabelText(currentText: String, isVirtualVi: Boolean, hostLang: String): String? {
+        val trimmed = currentText.trim()
+        // Only capture savedEnLabel when the host keyboard is actually English so a transition
+        // from JA/KO/RU into pending Virtual VI never poisons savedEnLabel with "日本語" etc.
+        if (hostLang == "en" && trimmed.isNotEmpty() && trimmed != VI_LABEL) {
+            savedEnLabel = trimmed
+        }
+        return if (isVirtualVi && currentText != VI_LABEL) VI_LABEL else null
+    }
+
     fun onDecoratorUpdated(decorator: Any, isVirtualVi: Boolean, hostLang: String) {
         if (inSelfUpdate) return
         decoratorRef = WeakReference(decorator)
         val spacebar = runCatching { spacebarField.get(decorator) as? View }.getOrNull() ?: return
         spacebarViewRef = WeakReference(spacebar)
         val tv = resolveLabelView(spacebar) ?: return
-        if (isVirtualVi) {
-            val current = tv.text?.toString()?.trim().orEmpty()
-            if (current.isNotEmpty() && current != VI_LABEL) {
-                savedEnLabel = current
-            }
-            if (tv.text?.toString() != VI_LABEL) {
-                tv.text = VI_LABEL
-            }
-        } else if (hostLang == "en") {
-            val current = tv.text?.toString()?.trim().orEmpty()
-            if (current.isNotEmpty() && current != VI_LABEL) {
-                savedEnLabel = current
-            }
+        val next = updateLabelText(tv.text?.toString().orEmpty(), isVirtualVi, hostLang)
+        if (next != null) {
+            tv.text = next
         }
     }
 
@@ -688,6 +698,101 @@ internal class SpacebarLabelController(
                     it.type.name == "com.google.android.libraries.inputmethod.widgets.SoftKeyView"
             }?.apply { isAccessible = true } ?: return null
             return SpacebarLabelController(updateMethod, spacebarField)
+        }
+    }
+}
+
+internal data class DeferredTogglePlan(
+    val toVi: Boolean,
+    val finishComposing: Boolean,
+    val resetHostContext: Boolean,
+    val refreshBeforeAndStrip: Boolean,
+    val syncSpacebarDecorator: Boolean,
+    val handOffHostNextWord: Boolean,
+    val clearStripForce: Boolean,
+)
+
+/**
+ * Coordinates the next-frame cleanup runnable after an instant EN <-> VI toggle with any
+ * burst keystrokes or Shift taps arriving before the Looper tick runs:
+ * - EN -> VI + Shift tap keeps composing finish & strip refresh intact while skipping
+ *   resetHostInputContext so the user's manual Shift stays armed.
+ * - EN -> VI + mutating keystroke cancels the deferred cleanup immediately.
+ * - VI -> EN + English keystroke skips handOffToHostNextWord/clearForce so in-progress
+ *   English typing and candidates are never wiped, while still syncing the spacebar decorator.
+ * - VI -> EN + Shift tap skips resetInputContext so manual Shift stays armed, clearing any
+ *   stale VI strip via clearForce instead.
+ */
+internal class InstantToggleGuard {
+    private var gen = 0L
+    private var pendingToVi: Boolean? = null
+    private var sawControlPress = false
+    private var sawMutatingPress = false
+
+    val currentGen: Long get() = gen
+
+    fun begin(toVi: Boolean): Long {
+        gen++
+        pendingToVi = toVi
+        sawControlPress = false
+        sawMutatingPress = false
+        return gen
+    }
+
+    fun cancel(): Long {
+        gen++
+        pendingToVi = null
+        sawControlPress = false
+        sawMutatingPress = false
+        return gen
+    }
+
+    /** Returns true when the caller should remove the queued deferred Runnable immediately. */
+    fun onUserKeyPress(isNonInsertingControl: Boolean): Boolean {
+        val toVi = pendingToVi ?: return false
+        if (isNonInsertingControl) {
+            sawControlPress = true
+            return false
+        }
+        sawMutatingPress = true
+        if (toVi) {
+            gen++
+            pendingToVi = null
+            sawControlPress = false
+            sawMutatingPress = false
+            return true
+        }
+        return false
+    }
+
+    fun consume(expectedGen: Long, hadStrip: Boolean, supportsSuggestions: Boolean): DeferredTogglePlan? {
+        val toVi = pendingToVi ?: return null
+        if (expectedGen != gen) return null
+        val control = sawControlPress
+        val mutating = sawMutatingPress
+        pendingToVi = null
+        sawControlPress = false
+        sawMutatingPress = false
+        return if (toVi) {
+            DeferredTogglePlan(
+                toVi = true,
+                finishComposing = !mutating,
+                resetHostContext = !mutating && !control,
+                refreshBeforeAndStrip = true,
+                syncSpacebarDecorator = false,
+                handOffHostNextWord = false,
+                clearStripForce = false,
+            )
+        } else {
+            DeferredTogglePlan(
+                toVi = false,
+                finishComposing = false,
+                resetHostContext = false,
+                refreshBeforeAndStrip = false,
+                syncSpacebarDecorator = true,
+                handOffHostNextWord = !mutating && !control && supportsSuggestions,
+                clearStripForce = hadStrip && !mutating && (!supportsSuggestions || control),
+            )
         }
     }
 }

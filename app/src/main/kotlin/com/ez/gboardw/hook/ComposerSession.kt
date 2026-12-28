@@ -137,6 +137,10 @@ internal class ComposerSession(val ime: Any, val manager: Any, access: Access,
         classify(event)
         return lastIsPress
     }
+    fun isNonInsertingControlPress(event: Any): Boolean {
+        classify(event)
+        return lastIsPress && lastDecision == Decision.NON_INSERTING
+    }
     fun isBackspacePress(event: Any): Boolean {
         classify(event)
         return lastIsPress && lastKey == '\b'

@@ -52,6 +52,7 @@ internal class SwitchAccelerator(
         val gen: Long,
     )
 
+    private val subtypeLock = Any()
     private val decoderLock = Any()
     private val inDeferredSubtype = ThreadLocal<Int>()
     private var subtypeGen = 0L
@@ -75,23 +76,38 @@ internal class SwitchAccelerator(
         get() = pendingDecoderReset != null
 
     fun deferSubtypeSwitch(invokeOriginal: () -> Unit): Boolean {
-        if ((inDeferredSubtype.get() ?: 0) > 0 || !scheduler.isMainThread()) return false
-        pendingSubtypeTask?.let { scheduler.removeCallbacks(it) }
-        val gen = ++subtypeGen
-        val task = Runnable {
-            if (gen != subtypeGen) return@Runnable
-            pendingSubtypeTask = null
-            val prev = inDeferredSubtype.get() ?: 0
-            inDeferredSubtype.set(prev + 1)
-            try {
-                invokeOriginal()
-            } finally {
-                if (prev <= 0) inDeferredSubtype.remove() else inDeferredSubtype.set(prev)
+        if ((inDeferredSubtype.get() ?: 0) > 0) return false
+        if (!scheduler.isMainThread()) {
+            // A synchronous off-main subtype switch is about to run: cancel any stale queued
+            // main-thread switch so it cannot fire later and revert the newer subtype.
+            synchronized(subtypeLock) {
+                subtypeGen++
+                pendingSubtypeTask?.let { scheduler.removeCallbacks(it) }
+                pendingSubtypeTask = null
             }
+            return false
         }
-        pendingSubtypeTask = task
-        subtypeDefers++
-        scheduler.postDelayed(SUBTYPE_DEFER_MS, task)
+        val task: Runnable
+        synchronized(subtypeLock) {
+            pendingSubtypeTask?.let { scheduler.removeCallbacks(it) }
+            val gen = ++subtypeGen
+            task = Runnable {
+                synchronized(subtypeLock) {
+                    if (gen != subtypeGen) return@Runnable
+                    pendingSubtypeTask = null
+                }
+                val prev = inDeferredSubtype.get() ?: 0
+                inDeferredSubtype.set(prev + 1)
+                try {
+                    invokeOriginal()
+                } finally {
+                    if (prev <= 0) inDeferredSubtype.remove() else inDeferredSubtype.set(prev)
+                }
+            }
+            pendingSubtypeTask = task
+            subtypeDefers++
+            scheduler.postDelayed(SUBTYPE_DEFER_MS, task)
+        }
         return true
     }
 
