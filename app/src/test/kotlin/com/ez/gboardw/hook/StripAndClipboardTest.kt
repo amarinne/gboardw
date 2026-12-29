@@ -1611,4 +1611,135 @@ class StripAndClipboardTest {
         assertTrue("containsSensitiveClip must also detect view-masked clips", controller.containsSensitiveClip(helper.clips))
         assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(9, isSensitive = controller.isActiveClipSensitive()))
     }
+
+    @Test fun pasteChipSwipeStatePreservesTapAndDismissesOnHorizontalOrVerticalDragAndFlick() {
+        val state = PasteChipSwipeState()
+        // 3x density phone: view 540x132 px (180x44 dp), touchSlop 24 px (8 dp).
+        // horizontalDismiss = 540 * 0.35 = 189 px (63 dp); verticalDismiss = 132 * 0.55 = 72.6 px (24.2 dp).
+        val geom = SwipeGeometry(viewWidth = 540f, viewHeight = 132f, density = 3f, touchSlop = 24f, allowHorizontal = true)
+
+        // 1. Short tap never locks or intercepts.
+        state.onDown(500f, 1000f, pointerId = 0, timeMs = 100L, geometry = geom)
+        val (tapMove, tapTransform) = state.onMove(506f, 1004f, timeMs = 130L)
+        assertEquals(SwipeMoveOutcome.PENDING, tapMove)
+        assertNull(tapTransform)
+        assertEquals(SwipeReleaseAction.NONE, state.onUp(506f, 1004f, timeMs = 150L).action)
+
+        // 2. Short horizontal drag past slop but under threshold snaps back.
+        state.onDown(500f, 1000f, pointerId = 0, timeMs = 200L, geometry = geom)
+        val (lockOut, lockTx) = state.onMove(540f, 1002f, timeMs = 250L)
+        assertEquals(SwipeMoveOutcome.LOCKED_DRAG, lockOut)
+        assertNotNull(lockTx)
+        assertEquals(40f, lockTx!!.translationX, 0.01f)
+        assertEquals(0f, lockTx.translationY, 0.01f)
+        assertTrue(lockTx.alpha < 1f && lockTx.alpha > 0.15f)
+        val (dragOut, _) = state.onMove(600f, 1005f, timeMs = 450L)
+        assertEquals(SwipeMoveOutcome.DRAGGING, dragOut)
+        val snap = state.onUp(600f, 1005f, timeMs = 550L)
+        assertEquals(SwipeReleaseAction.SNAP_BACK, snap.action)
+        assertEquals(SwipeAxis.HORIZONTAL, snap.axis)
+
+        // 3. Horizontal swipe left past distance threshold dismisses with negative fly-out.
+        state.onDown(500f, 1000f, pointerId = 0, timeMs = 600L, geometry = geom)
+        state.onMove(450f, 1000f, timeMs = 650L)
+        val (_, farTx) = state.onMove(280f, 1000f, timeMs = 800L)
+        assertEquals(0.15f, farTx!!.alpha, 0.01f)
+        val leftDismiss = state.onUp(280f, 1000f, timeMs = 850L)
+        assertEquals(SwipeReleaseAction.DISMISS, leftDismiss.action)
+        assertEquals(SwipeAxis.HORIZONTAL, leftDismiss.axis)
+        assertEquals(-1, leftDismiss.direction)
+        assertTrue(leftDismiss.flyOutPx <= -540f)
+
+        // 4. Vertical swipe up past distance threshold dismisses with negative fly-out.
+        state.onDown(500f, 1000f, pointerId = 0, timeMs = 900L, geometry = geom)
+        val (vLock, vTx) = state.onMove(502f, 960f, timeMs = 930L)
+        assertEquals(SwipeMoveOutcome.LOCKED_DRAG, vLock)
+        assertEquals(0f, vTx!!.translationX, 0.01f)
+        assertEquals(-40f, vTx.translationY, 0.01f)
+        val upDismiss = state.onUp(502f, 910f, timeMs = 980L)
+        assertEquals(SwipeReleaseAction.DISMISS, upDismiss.action)
+        assertEquals(SwipeAxis.VERTICAL, upDismiss.axis)
+        assertEquals(-1, upDismiss.direction)
+        assertTrue(upDismiss.flyOutPx <= -132f)
+
+        // 5. Quick flick right (shorter than 189px distance, >= 48px minFling, fast >= 1200 px/s) dismisses.
+        state.onDown(500f, 1000f, pointerId = 0, timeMs = 1000L, geometry = geom)
+        state.onMove(535f, 1000f, timeMs = 1015L)
+        val flick = state.onUp(590f, 1000f, timeMs = 1030L)
+        assertEquals(SwipeReleaseAction.DISMISS, flick.action)
+        assertEquals(SwipeAxis.HORIZONTAL, flick.axis)
+        assertEquals(1, flick.direction)
+
+        // 6. Drag right then flick sharply back left cancels instead of false-dismissing.
+        state.onDown(500f, 1000f, pointerId = 0, timeMs = 1100L, geometry = geom)
+        state.onMove(640f, 1000f, timeMs = 1140L)
+        val reversed = state.onUp(570f, 1000f, timeMs = 1160L)
+        assertEquals(SwipeReleaseAction.SNAP_BACK, reversed.action)
+
+        // 7. Overflowing multi-chip bar defers horizontal drags to HorizontalScrollView, while vertical still dismisses.
+        val scrollGeom = geom.copy(allowHorizontal = false)
+        state.onDown(500f, 1000f, pointerId = 0, timeMs = 1200L, geometry = scrollGeom)
+        assertEquals(SwipeMoveOutcome.DISARM, state.onMove(560f, 1000f, timeMs = 1230L).first)
+        assertFalse(state.armed)
+
+        state.onDown(500f, 1000f, pointerId = 0, timeMs = 1300L, geometry = scrollGeom)
+        assertEquals(SwipeMoveOutcome.LOCKED_DRAG, state.onMove(500f, 1040f, timeMs = 1330L).first)
+        val downDismiss = state.onUp(500f, 1090f, timeMs = 1380L)
+        assertEquals(SwipeReleaseAction.DISMISS, downDismiss.action)
+        assertEquals(SwipeAxis.VERTICAL, downDismiss.axis)
+        assertEquals(1, downDismiss.direction)
+
+        // 8. Multi-touch rollover before drag locks disarms; cancel mid-drag snaps back.
+        state.onDown(500f, 1000f, pointerId = 0, timeMs = 1400L, geometry = geom)
+        assertTrue(state.onPointerDown())
+        assertFalse(state.armed)
+
+        state.onDown(500f, 1000f, pointerId = 0, timeMs = 1500L, geometry = geom)
+        state.onMove(550f, 1000f, timeMs = 1530L)
+        assertEquals(SwipeReleaseAction.SNAP_BACK, state.onCancel().action)
+    }
+
+    @Test fun autoPasteControllerUserDismissHidesImmediatelyAndGuardsAgainstNewClipRace() {
+        val dismissMethod = FakeAutoPasteHelper::class.java.getDeclaredMethod("dismiss", Int::class.javaPrimitiveType)
+        val controller = AutoPasteController.from(FakeAutoPasteHelper::class.java, dismissMethod)!!
+        val helper = FakeAutoPasteHelper()
+        val clipA = FakeClipItem(FakeClipContent("not clean....", "", 0, 0, "", 0))
+        helper.clips = listOf(clipA)
+        controller.trackHelper(helper)
+
+        val infoA = controller.activeClipInfo()!!
+        assertEquals(System.identityHashCode(clipA), infoA.clipId)
+        assertTrue(controller.hasActiveClip())
+        assertTrue(controller.canTriggerPaste(infoA))
+
+        // Begin user swipe dismiss: immediately hides clip A during fly-out animation.
+        assertTrue(controller.beginUserDismiss(infoA.clipId))
+        assertFalse(controller.hasActiveClip())
+        assertNull(controller.cachedClipInfo())
+        assertNull(controller.activeClipInfo())
+        assertFalse(controller.canTriggerPaste(infoA))
+        assertNull("dismiss() waits until fly-out completes", helper.dismissedCode)
+
+        // Complete user swipe dismiss: calls Gboard AutoPasteSuggestionHelper.dismiss(10).
+        assertTrue(controller.completeUserDismiss(infoA.clipId))
+        assertEquals(AutoPasteController.USER_DISMISS_REASON, helper.dismissedCode)
+        assertFalse(NativeAutoPastePolicy.shouldSuppressDismiss(AutoPasteController.USER_DISMISS_REASON))
+        assertNull(helper.clips)
+
+        // Race guard: if a brand-new clip B arrives mid-fly-out, clip A's completion MUST NOT dismiss clip B.
+        val clipB = FakeClipItem(FakeClipContent("fresh clip B", "", 0, 0, "", 0))
+        val clipC = FakeClipItem(FakeClipContent("fresh clip C", "", 0, 0, "", 0))
+        helper.dismissedCode = null
+        helper.clips = listOf(clipB)
+        helper.suggestions = FakeProactiveSuggestions()
+        val infoB = controller.activeClipInfo()!!
+        assertTrue(controller.beginUserDismiss(infoB.clipId))
+        // Clip C arrives before clip B's 120ms fly-out completes.
+        helper.clips = listOf(clipC)
+        assertTrue("New clip C must immediately supersede dismissing clip B", controller.hasActiveClip())
+        assertEquals("fresh clip C", controller.activeClipInfo()!!.fullText)
+        assertFalse("Old clip B completion must not dismiss new clip C", controller.completeUserDismiss(infoB.clipId))
+        assertNull(helper.dismissedCode)
+        assertNotNull(helper.clips)
+    }
 }

@@ -64,11 +64,14 @@ class EngineHook : XposedModule() {
     @Volatile private var maxDispatchNanos = 0L
     @Volatile private var suggestionsAccepted = 0
     @Volatile private var clipsPasted = 0
+    @Volatile private var clipsDismissed = 0
     @Volatile private var longClipsCaptured = 0
     @Volatile private var pastesRewritten = 0
     @Volatile private var chunkedCommits = 0
     @Volatile private var nativePasteHooked = false
+    @Volatile private var pasteSwipeHooked = false
     @Volatile private var autoPaste: AutoPasteController? = null
+    private var pasteChipSwipe: PasteChipSwipeController? = null
     private val longClipCache = LongClipCache()
     @Volatile private var clipboardHistoryHooked = false
     @Volatile private var clipboardAdapterTrimHooked = false
@@ -251,6 +254,7 @@ class EngineHook : XposedModule() {
             hook(InputMethodService::class.java.getDeclaredMethod("onWindowHidden")).intercept { chain ->
                 runCatching {
                     languagePopup?.dismiss()
+                    pasteChipSwipe?.flushAndReset()
                     clearLanguageLoadingOnMain()
                 }
                 chain.proceed()
@@ -264,6 +268,7 @@ class EngineHook : XposedModule() {
                     cancelDeferredToggle()
                     cancelDeferredStripSync()
                     languagePopup?.dismiss()
+                    pasteChipSwipe?.flushAndReset()
                     clearLanguageLoadingOnMain()
                     autoPaste?.clearCachedClip()
                     lastCommittedWord = ""
@@ -1044,10 +1049,12 @@ class EngineHook : XposedModule() {
                         .put("max_dispatch_us", maxDispatchUs)
                         .put("suggestions_accepted", suggestionsAccepted)
                         .put("clips_pasted", clipsPasted)
+                        .put("clips_dismissed", clipsDismissed)
                         .put("long_clips_captured", longClipsCaptured)
                         .put("pastes_rewritten", pastesRewritten)
                         .put("chunked_commits", chunkedCommits)
                         .put("native_paste_hooked", nativePasteHooked)
+                        .put("paste_swipe_hooked", pasteSwipeHooked)
                         .put("auto_paste_priority_hooked", autoPaste != null)
                         .put("auto_paste_active", autoPaste?.hasActiveClip() ?: false)
                         .put("clipboard_history_hooked", clipboardHistoryHooked)
@@ -1473,21 +1480,50 @@ class EngineHook : XposedModule() {
                         }
                         fastPairHooked = true
                     }
-                    val loader = access.method("handle").declaringClass.classLoader
-                    val softKeyboardView = Class.forName(
-                        "com.google.android.libraries.inputmethod.widgets.SoftKeyboardView", false, loader
-                    )
-                    val dispatchTouch = softKeyboardView.getDeclaredMethod("dispatchTouchEvent", MotionEvent::class.java)
-                    hooks += hook(dispatchTouch).intercept { chain ->
-                        val view = chain.thisObject as? View
-                        val ev = chain.args.getOrNull(0) as? MotionEvent
-                        if (view != null && ev != null &&
+                }
+            }
+            runCatching {
+                val swipeController = PasteChipSwipeController(
+                    autoPasteProvider = { autoPaste },
+                    onDismissStarted = {
+                        nativeCandidates?.clearPasteCandidates()
+                    },
+                    onDismissCompleted = { clipId, wasInStripSlot ->
+                        val dismissed = autoPaste?.completeUserDismiss(clipId) == true
+                        if (dismissed) {
+                            clipsDismissed++
+                        } else if (wasInStripSlot) {
+                            nativeCandidates?.clearPasteCandidates()
+                            scheduleStripRefresh()
+                        }
+                    },
+                )
+                pasteChipSwipe = swipeController
+                val loader = access.method("handle").declaringClass.classLoader
+                val softKeyboardView = Class.forName(
+                    "com.google.android.libraries.inputmethod.widgets.SoftKeyboardView", false, loader
+                )
+                val dispatchTouch = softKeyboardView.getDeclaredMethod("dispatchTouchEvent", MotionEvent::class.java)
+                hooks += hook(dispatchTouch).intercept { chain ->
+                    val view = chain.thisObject as? View
+                    val ev = chain.args.getOrNull(0) as? MotionEvent
+                    if (view != null && ev != null && !swipeController.isForwardingCancel) {
+                        if (swipeController.isActivelyDragging(view) &&
+                            runCatching { swipeController.onTouch(view, ev) }.getOrDefault(false)) {
+                            return@intercept true
+                        }
+                        if (languageSwitcher != null &&
                             runCatching { ensureLanguagePopup().onTouch(view, ev) }.getOrDefault(false)) {
                             return@intercept true
                         }
-                        chain.proceed()
+                        if (autoPaste != null &&
+                            runCatching { swipeController.onTouch(view, ev) }.getOrDefault(false)) {
+                            return@intercept true
+                        }
                     }
+                    chain.proceed()
                 }
+                pasteSwipeHooked = true
             }
             runCatching {
                 val controller = SpacebarLabelController.from(access)
@@ -1526,6 +1562,7 @@ class EngineHook : XposedModule() {
                         autoPaste = pasteController
                         hooks += hook(pasteController.showWithPriorityMethod).intercept { chain ->
                             pasteController.trackHelper(chain.thisObject)
+                            runCatching { pasteChipSwipe?.onNewClipShown() }
                             val priorityName = (chain.args.getOrNull(0) as? Enum<*>)?.name
                             val res = if (NativeAutoPastePolicy.shouldDemoteToCoexist(priorityName)) {
                                 chain.proceed(arrayOf(pasteController.preemptive, chain.args[1]))
@@ -1817,6 +1854,7 @@ class EngineHook : XposedModule() {
             languageSwitcher = null
             spacebarController = null
             autoPaste = null
+            pasteChipSwipe = null
             autoCapBridge = null
             nativeCandidates = null
             globeThrottleLatinHooked = false
@@ -1827,6 +1865,7 @@ class EngineHook : XposedModule() {
             fastPairHooked = false
             spacebarHooked = false
             nativePasteHooked = false
+            pasteSwipeHooked = false
             clipboardHistoryHooked = false
             clipboardAdapterTrimHooked = false
             clipboardCaptureHooked = false

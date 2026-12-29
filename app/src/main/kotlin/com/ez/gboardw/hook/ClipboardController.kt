@@ -214,6 +214,7 @@ internal class AutoPasteController internal constructor(
     @Volatile private var activeHelperRef: WeakReference<Any>? = null
     @Volatile private var cachedAccessor: Pair<Class<*>, ClipContentAccessor>? = null
     @Volatile private var cachedClip: ActiveClipInfo? = null
+    @Volatile private var dismissingClipId: Int = 0
     @Volatile var longClipCache: LongClipCache? = null
 
     fun trackHelper(helper: Any?) {
@@ -227,11 +228,98 @@ internal class AutoPasteController internal constructor(
         cachedClip = null
     }
 
+    fun activeFirstClipId(): Int {
+        val helper = activeHelperRef?.get() ?: return 0
+        val items = runCatching { clipItemsField.get(helper) as? List<*> }.getOrNull()
+        val firstClip = items?.firstOrNull() ?: return 0
+        return System.identityHashCode(firstClip)
+    }
+
+    private fun isDismissing(firstClip: Any): Boolean {
+        val dismissing = dismissingClipId
+        if (dismissing == 0) return false
+        val liveId = System.identityHashCode(firstClip)
+        if (liveId == dismissing) return true
+        // A newer clip replaced the one being dismissed.
+        dismissingClipId = 0
+        return false
+    }
+
     fun hasActiveClip(): Boolean {
         val helper = activeHelperRef?.get() ?: return false
         val items = runCatching { clipItemsField.get(helper) as? List<*> }.getOrNull()
-        if (items == null || items.isEmpty()) return false
+        val firstClip = items?.firstOrNull() ?: return false
+        if (isDismissing(firstClip)) return false
         return runCatching { proactiveSuggestionsField.get(helper) != null }.getOrDefault(false)
+    }
+
+    /** Returns live attached native paste chip views currently tracked by AutoPasteSuggestionHelper. */
+    fun activeChipViews(): List<View> {
+        val helper = activeHelperRef?.get() ?: return emptyList()
+        val items = runCatching { clipItemsField.get(helper) as? List<*> }.getOrNull()
+        val firstClip = items?.firstOrNull() ?: return emptyList()
+        if (isDismissing(firstClip)) return emptyList()
+        if (!runCatching { proactiveSuggestionsField.get(helper) != null }.getOrDefault(false)) {
+            return emptyList()
+        }
+        val views = ArrayList<View>(4)
+        for (field in mapFields) {
+            val map = runCatching { field.get(helper) as? Map<*, *> }.getOrNull() ?: continue
+            for (k in map.keys) {
+                if (k is View && k.isAttachedToWindow && k.isShown && views.none { it === k }) {
+                    views.add(k)
+                }
+            }
+        }
+        return views
+    }
+
+    /**
+     * Marks the active clip as dismissing immediately upon swipe commit so typing or strip
+     * refreshes during the fly-out animation cannot resurrect the swiped chip.
+     */
+    fun beginUserDismiss(expectedClipId: Int = 0): Boolean {
+        val helper = activeHelperRef?.get() ?: return false
+        val items = runCatching { clipItemsField.get(helper) as? List<*> }.getOrNull()
+        val firstClip = items?.firstOrNull() ?: run {
+            cachedClip = null
+            return false
+        }
+        val liveId = System.identityHashCode(firstClip)
+        if (expectedClipId != 0 && liveId != expectedClipId) return false
+        dismissingClipId = liveId
+        cachedClip = null
+        return true
+    }
+
+    /**
+     * Completes user swipe dismissal by invoking Gboard's AutoPasteSuggestionHelper.dismiss(10).
+     * Guarded by [expectedClipId] so a newer clip copied mid-animation is never dismissed.
+     */
+    fun completeUserDismiss(expectedClipId: Int = 0): Boolean {
+        if (expectedClipId == 0 || dismissingClipId == expectedClipId) {
+            dismissingClipId = 0
+        }
+        val helper = activeHelperRef?.get() ?: return false
+        val items = runCatching { clipItemsField.get(helper) as? List<*> }.getOrNull()
+        val firstClip = items?.firstOrNull() ?: run {
+            cachedClip = null
+            return false
+        }
+        if (expectedClipId != 0 && System.identityHashCode(firstClip) != expectedClipId) {
+            return false
+        }
+        cachedClip = null
+        val method = dismissMethod ?: return false
+        return runCatching {
+            method.invoke(helper, USER_DISMISS_REASON)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun dismissActiveClip(expectedClipId: Int = 0): Boolean {
+        if (!beginUserDismiss(expectedClipId)) return false
+        return completeUserDismiss(expectedClipId)
     }
 
     fun isActiveClipSensitive(): Boolean {
@@ -277,6 +365,7 @@ internal class AutoPasteController internal constructor(
             return null
         }
         val firstClip = items[0] ?: run { cachedClip = null; return null }
+        if (isDismissing(firstClip)) { cachedClip = null; return null }
 
         val accessor = accessorFor(firstClip.javaClass)
         val content = accessor.read(firstClip)
@@ -321,6 +410,7 @@ internal class AutoPasteController internal constructor(
         }
         val items = runCatching { clipItemsField.get(helper) as? List<*> }.getOrNull()
         val firstClip = items?.firstOrNull() ?: return false
+        if (isDismissing(firstClip)) return false
         val content = accessorFor(firstClip.javaClass).read(firstClip)
         if (expectedClip != null) {
             if (expectedClip.clipId != 0 && System.identityHashCode(firstClip) != expectedClip.clipId) {
@@ -350,6 +440,7 @@ internal class AutoPasteController internal constructor(
         }
         val items = runCatching { clipItemsField.get(helper) as? List<*> }.getOrNull()
         val firstClip = items?.firstOrNull() ?: return PasteOutcome.NONE
+        if (isDismissing(firstClip)) return PasteOutcome.NONE
         val content = accessorFor(firstClip.javaClass).read(firstClip)
         if (expectedClip != null) {
             if (expectedClip.clipId != 0 && System.identityHashCode(firstClip) != expectedClip.clipId) {
@@ -441,6 +532,9 @@ internal class AutoPasteController internal constructor(
 
     companion object {
         const val CLIP_ICON = "\uD83D\uDCCB"
+        // Matches Gboard's explicit clipboard clear/delete dismiss reason (not suppressed by
+        // NativeAutoPastePolicy, leaves the item intact in persistent clipboard history).
+        const val USER_DISMISS_REASON = 10
         // Cap length without adding a manual ellipsis: Gboard's chip_candidate_layout
         // AutoCenterScaleTextView scales and ellipsizes to the exact slot pixel width.
         private const val MAX_LABEL_CODEPOINTS = 24
